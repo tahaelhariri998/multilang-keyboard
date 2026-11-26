@@ -9,16 +9,16 @@
 <p align="center">
   <a href="README.en.md">English</a> ·
   <a href="CHANGELOG.md">سجل التغييرات</a> ·
-  <a href="https://github.com/telhariri/multilang-keyboard/releases/latest">أحدث إصدار</a>
+  <a href="https://github.com/tahaelhariri998/multilang-keyboard/releases/latest">أحدث إصدار</a>
 </p>
 
 <p align="center">
-  <img alt="GitHub Release" src="https://img.shields.io/github/v/release/telhariri/multilang-keyboard?style=flat-square">
+  <img alt="GitHub Release" src="https://img.shields.io/github/v/release/tahaelhariri998/multilang-keyboard?style=flat-square">
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white">
   <img alt="Linux" src="https://img.shields.io/badge/Linux-supported-1793D1?style=flat-square&logo=linux&logoColor=white">
   <img alt="Windows supported" src="https://img.shields.io/badge/Windows-supported-0078D6?style=flat-square&logo=windows&logoColor=white">
   <img alt="Local word scoring" src="https://img.shields.io/badge/word%20scoring-local-2E8B57?style=flat-square">
-  <img alt="MIT License" src="https://img.shields.io/github/license/telhariri/multilang-keyboard?style=flat-square">
+  <img alt="MIT License" src="https://img.shields.io/github/license/tahaelhariri998/multilang-keyboard?style=flat-square">
 </p>
 
 ---
@@ -51,29 +51,29 @@
 |:--|:--|:--|
 | **KDE Plasma على Wayland** | مستخدم ومتحقق منه على EndeavourOS | يعمل عبر وحدة Fcitx5 خلفية مع لغتَيك فقط (`keyboard-us` و`keyboard-ara`) دون إضافة لغة ثالثة. |
 | **Linux على X11** | مدعوم مع إعدادات النظام المناسبة | يعتمد اعتراض المفاتيح وتبديل التخطيط على جلسة X11 و`libX11` / `xkb-switch`. |
-| **Windows 10/11 (64 بت)** | مدعوم | يتوفر مثبت وحزمة محمولة من [أحدث إصدار](https://github.com/telhariri/multilang-keyboard/releases/latest). يستخدم خطاف لوحة مفاتيح أصليًا بـRust وواجهات Windows للإدخال والتبديل. |
+| **Windows 10/11 (64 بت)** | مدعوم | يتوفر مثبت وحزمة محمولة من [أحدث إصدار](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest). يستخدم خطاف لوحة مفاتيح أصليًا بـRust وواجهات Windows للإدخال والتبديل. |
 | **Wayland خارج KDE** | غير مدعوم حاليًا | عزل Wayland يمنع مراقبة المفاتيح عالميًا؛ وحدة Fcitx الحالية تستهدف KDE/KWin. |
 
 يفترض التطبيق تخطيطي **US English** و**Arabic 101**.
 
 ## التنزيل والتثبيت
 
-جميع الحزم الجاهزة وملفات التحقق `SHA256SUMS.txt` متاحة للتحميل المباشر من [صفحة الإصدارات على GitHub](https://github.com/telhariri/multilang-keyboard/releases/latest):
+جميع الحزم الجاهزة وملفات التحقق `SHA256SUMS.txt` متاحة للتحميل المباشر من [صفحة الإصدارات على GitHub](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest):
 
-- **Windows 10/11 (مثبّت):** [Multilang-Setup.exe](https://github.com/telhariri/multilang-keyboard/releases/latest/download/Multilang-Setup.exe)
-- **Windows 10/11 (نسخة محمولة):** [Multilang-Windows-x64.zip](https://github.com/telhariri/multilang-keyboard/releases/latest/download/Multilang-Windows-x64.zip)
-- **Linux (حزمة الإصدار مع سكربت التثبيت):** [Multilang-Linux-x64.tar.gz](https://github.com/telhariri/multilang-keyboard/releases/latest/download/Multilang-Linux-x64.tar.gz)
-- **بصمات التحقق:** [SHA256SUMS.txt](https://github.com/telhariri/multilang-keyboard/releases/latest/download/SHA256SUMS.txt)
+- **Windows 10/11 (مثبّت):** [Multilang-Setup.exe](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/Multilang-Setup.exe)
+- **Windows 10/11 (نسخة محمولة):** [Multilang-Windows-x64.zip](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/Multilang-Windows-x64.zip)
+- **Linux (حزمة الإصدار مع سكربت التثبيت):** [Multilang-Linux-x64.tar.gz](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/Multilang-Linux-x64.tar.gz)
+- **بصمات التحقق:** [SHA256SUMS.txt](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/SHA256SUMS.txt)
 
 ### Windows 10/11 (64 بت)
 
-نزّل [مثبّت Multilang](https://github.com/telhariri/multilang-keyboard/releases/latest/download/Multilang-Setup.exe) أو [الحزمة المحمولة](https://github.com/telhariri/multilang-keyboard/releases/latest/download/Multilang-Windows-x64.zip). لا يحتاج إصدار Windows إلى تثبيت Python أو Rust. يضيف المثبّت اختصارًا إلى قائمة ابدأ، ويتيح إنشاء اختصار على سطح المكتب. يبدأ التطبيق مع تسجيل الدخول افتراضيًا؛ أزل تحديد الخيار أثناء التثبيت لإيقاف التشغيل التلقائي.
+نزّل [مثبّت Multilang](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/Multilang-Setup.exe) أو [الحزمة المحمولة](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/Multilang-Windows-x64.zip). لا يحتاج إصدار Windows إلى تثبيت Python أو Rust. يضيف المثبّت اختصارًا إلى قائمة ابدأ، ويتيح إنشاء اختصار على سطح المكتب. يبدأ التطبيق مع تسجيل الدخول افتراضيًا؛ أزل تحديد الخيار أثناء التثبيت لإيقاف التشغيل التلقائي.
 
 تأكد من إضافة تخطيطي **US English** و**Arabic 101** في إعدادات Windows. يعمل التطبيق في شريط النظام؛ افتح قائمته لإظهار النافذة أو إيقاف التصحيح أو الخروج.
 
 ### Linux (من حزمة الإصدار الجاهزة)
 
-نزّل [Multilang-Linux-x64.tar.gz](https://github.com/telhariri/multilang-keyboard/releases/latest/download/Multilang-Linux-x64.tar.gz)، فكّ الضغط، ثم شغّل المثبّت (يدعم Arch/EndeavourOS وDebian/Ubuntu وFedora):
+نزّل [Multilang-Linux-x64.tar.gz](https://github.com/tahaelhariri998/multilang-keyboard/releases/latest/download/Multilang-Linux-x64.tar.gz)، فكّ الضغط، ثم شغّل المثبّت (يدعم Arch/EndeavourOS وDebian/Ubuntu وFedora):
 
 ```bash
 tar -xzf Multilang-Linux-x64.tar.gz
@@ -88,7 +88,7 @@ cd Multilang-Linux-x64
 يتطلب تشغيل نسخة المصدر Python 3.10 أو أحدث. يحتاج التثبيت الأول إلى اتصال بالإنترنت لتنزيل المكتبات وبيانات الكلمات؛ بعد ذلك يعمل التقييم دون اتصال:
 
 ```bash
-git clone https://github.com/telhariri/multilang-keyboard.git
+git clone https://github.com/tahaelhariri998/multilang-keyboard.git
 cd multilang-keyboard
 ./scripts/install-linux.sh
 ```
@@ -140,7 +140,7 @@ tests/                          اختبارات Python الشاملة
 
 ## ادعم المشروع وشارك رأيك
 
-إذا وجدت Multilang مفيدًا، أطلب منك دعم هذا المشروع والمشاريع المشابهة: امنح المستودع نجمة، شاركه مع المهتمين، أو ساهم في تطويره. ملاحظاتك وتقارير الأخطاء واقتراحاتك تساعدني على تحسين الأداة؛ أضف خطوات إعادة المشكلة ونظام التشغيل الذي تستخدمه في [مشكلة جديدة على GitHub](https://github.com/telhariri/multilang-keyboard/issues).
+إذا وجدت Multilang مفيدًا، أطلب منك دعم هذا المشروع والمشاريع المشابهة: امنح المستودع نجمة، شاركه مع المهتمين، أو ساهم في تطويره. ملاحظاتك وتقارير الأخطاء واقتراحاتك تساعدني على تحسين الأداة؛ أضف خطوات إعادة المشكلة ونظام التشغيل الذي تستخدمه في [مشكلة جديدة على GitHub](https://github.com/tahaelhariri998/multilang-keyboard/issues).
 
 ## الترخيص
 
