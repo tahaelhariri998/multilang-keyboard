@@ -58,6 +58,7 @@ class RustKeyboardHook:
         self._correction_ref = _CORRECTION(self._correct)
         self._status_ref = _STATUS(self._status)
         self.started = False
+        self._last_hwnd = 0
 
     def start(self):
         path = next((candidate for candidate in _library_candidates() if candidate.is_file()), None)
@@ -91,8 +92,24 @@ class RustKeyboardHook:
 
     def _correct(self, word_ptr, word_len, output_ptr, output_capacity, output_len, target_language):
         try:
+            if os.name == "nt":
+                try:
+                    hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                except Exception:
+                    hwnd = 0
+                if self._last_hwnd and hwnd != self._last_hwnd:
+                    reset_fn = getattr(self.monitor, "reset_sentence", None)
+                    if reset_fn is not None:
+                        reset_fn()
+                self._last_hwnd = hwnd
+
             word = ctypes.string_at(word_ptr, word_len).decode("utf-8")
-            replacement, target = self.monitor._recognize_word(word)
+            evaluate_fn = getattr(self.monitor, "evaluate_word", None)
+            if evaluate_fn is not None:
+                replacement, target, switch_layout, _kind = evaluate_fn(word)
+            else:
+                replacement, target = self.monitor._recognize_word(word)
+                switch_layout = True
             if replacement is None:
                 return 0
             encoded = replacement.encode("utf-8")
@@ -100,9 +117,9 @@ class RustKeyboardHook:
                 return 0
             ctypes.memmove(output_ptr, encoded, len(encoded))
             output_len[0] = len(encoded)
-            # Any correction passed the high-confidence language check, so
-            # switch layouts immediately after this word.
-            target_language[0] = (1 if target == "en" else 2) | 0x100
+            # Only request layout switch when the correction actually switched languages.
+            flag = 0x100 if switch_layout else 0
+            target_language[0] = (1 if target == "en" else 2) | flag
             return 1
         except Exception as exc:
             logger.debug("Rust callback error: %s", exc)

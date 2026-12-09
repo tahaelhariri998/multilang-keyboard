@@ -530,6 +530,11 @@ class LayoutSwitcher:
         if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
             if LayoutSwitcher._switch_fcitx(language):
                 return True
+        return LayoutSwitcher._switch_kde_xkb_only(language)
+
+    @staticmethod
+    def _switch_kde_xkb_only(language: str) -> bool:
+        """Switch KWin's active XKB layout index directly via org.kde.KeyboardLayouts."""
         gdbus = shutil.which("gdbus")
         if not gdbus:
             return False

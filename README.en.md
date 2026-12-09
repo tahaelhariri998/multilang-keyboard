@@ -39,10 +39,12 @@ Words are checked individually. After a correction, the selected layout stays in
 
 ## What it does
 
+- **Layout correction + offline word & sentence spellcheck:** Fixes wrong-layout words with automatic layout switching, plus conservative live word and sentence-context spellchecking without flipping layouts.
+- **Sentence & Text Checker tab («مدقق الجمل والنصوص»):** Inspect full sentences or clipboard text offline with clickable suggestions, Fix All, personal dictionary entries, and independent persisted toggles.
 - **Corrects one word at a time:** It does not rewrite a whole sentence because of one typo.
 - **Switches the keyboard layout:** After correcting a word, it asks the system to keep typing in the matching language.
 - **Leaves uncertain words alone:** Rare or ambiguous words are not guessed at.
-- **Runs locally:** Word scoring uses local data; typed text is not sent to an external service.
+- **Runs locally:** Scoring and spellchecking use local data; typed text is not sent to an external service.
 - **Stays in the system tray:** Press **Start** and the window hides while Multilang continues running.
 
 ## Compatibility

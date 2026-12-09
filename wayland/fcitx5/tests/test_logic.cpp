@@ -147,6 +147,12 @@ int main() {
         CHECK(ok->switched == "?");
         CHECK(ok->replacement == "hello");
 
+        auto noSwitch = parseFixResponse("FIX\ten\t0\treceive");
+        CHECK(noSwitch.has_value());
+        CHECK(noSwitch->language == "en");
+        CHECK(noSwitch->switched == "0");
+        CHECK(noSwitch->replacement == "receive");
+
         CHECK(!parseFixResponse("NONE").has_value());
         CHECK(!parseFixResponse("FIX\tfr\t1\tbonjour").has_value());
         CHECK(!parseFixResponse("FIX\ten\t1\t").has_value());
@@ -170,6 +176,36 @@ int main() {
         CHECK(findTargetKeyboardIm(group, "ar") == "keyboard-ara");
         CHECK(findTargetKeyboardIm(group, "en") == "keyboard-us");
         CHECK(findTargetKeyboardIm(group, "fr").empty());
+    }
+
+    // 10. UTF-8 surrounding-text indexing & empty-BackSpace / horizontal-cursor logic.
+    {
+        const std::string arabicSample = "سلام عليكم";
+        CHECK(utf8CharCount(arabicSample) == 10);
+        CHECK(utf8CodepointAtIndex(arabicSample, 0) == U'س');
+        CHECK(utf8CodepointAtIndex(arabicSample, 4) == U' ');
+        CHECK(utf8CodepointAtIndex(arabicSample, 5) == U'ع');
+        CHECK(utf8CodepointAtIndex(arabicSample, 9) == U'م');
+        CHECK(utf8CodepointAtIndex(arabicSample, 10) == 0);
+
+        CHECK(!shouldSkipAfterEmptyBackspace("", 0, 0));
+        CHECK(!shouldSkipAfterEmptyBackspace("س", 1, 1));
+        CHECK(!shouldSkipAfterEmptyBackspace("مرحبا س", 7, 7));
+        CHECK(shouldSkipAfterEmptyBackspace("مرحبا س", 4, 4));
+        CHECK(!shouldSkipAfterEmptyBackspace("hello world", 11, 6));
+
+        CHECK(!shouldSkipAtCursor("hello world", 0));
+        CHECK(!shouldSkipAtCursor("hello world", 6));
+        CHECK(shouldSkipAtCursor("hello world", 5));
+
+        Composition fallback;
+        fallback.noteCommitted(5, 1); // "hello "
+        CHECK(fallback.handleEmptyBackspaceFallback()); // deleted ' ', now at "hello"
+        for (int i = 0; i < 4; ++i) {
+            CHECK(fallback.handleEmptyBackspaceFallback()); // deleting 'o','l','l','e'
+        }
+        CHECK(!fallback.handleEmptyBackspaceFallback()); // deleted 'h', word erased
+        CHECK(!fallback.handleEmptyBackspaceFallback()); // extra BackSpace stays clear
     }
 
     std::cout << "All multilang Fcitx5 C++ logic tests passed.\n";

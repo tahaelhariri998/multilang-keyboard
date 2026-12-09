@@ -47,6 +47,41 @@ inline size_t utf8CharCount(std::string_view text) {
     return count;
 }
 
+inline char32_t utf8CodepointAtIndex(std::string_view utf8, size_t charIndex) {
+    size_t idx = 0;
+    size_t i = 0;
+    const size_t n = utf8.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+        char32_t cp = 0;
+        size_t len = 1;
+        if (b0 < 0x80) {
+            cp = b0;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = (static_cast<char32_t>(b0 & 0x1F) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3F);
+            len = 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = (static_cast<char32_t>(b0 & 0x0F) << 12) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3F) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3F);
+            len = 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = (static_cast<char32_t>(b0 & 0x07) << 18) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3F) << 12) |
+                 (static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3F) << 6) |
+                 static_cast<char32_t>(static_cast<unsigned char>(utf8[i + 3]) & 0x3F);
+            len = 4;
+        }
+        if (idx == charIndex) {
+            return cp;
+        }
+        ++idx;
+        i += len;
+    }
+    return 0;
+}
+
 inline char32_t firstCodepoint(std::string_view text) {
     if (text.empty()) {
         return 0;
@@ -180,6 +215,33 @@ inline bool isBoundaryCharacter(char32_t codepoint) {
            codepoint == 0x060C || // ،
            codepoint == 0x061B || // ؛
            codepoint == 0x061F;   // ؟
+}
+
+inline bool isWordOrInteriorChar(char32_t cp) {
+    return isWordCharacter(cp) || isDigit(cp) || isIdentifierConnector(cp);
+}
+
+inline bool shouldSkipAfterEmptyBackspace(std::string_view surroundingUtf8,
+                                          uint32_t cursorCharIndex,
+                                          uint32_t anchorCharIndex) {
+    if (anchorCharIndex != cursorCharIndex) {
+        const uint32_t newCursor = std::min(cursorCharIndex, anchorCharIndex);
+        if (newCursor == 0) {
+            return false;
+        }
+        return isWordOrInteriorChar(utf8CodepointAtIndex(surroundingUtf8, newCursor - 1));
+    }
+    if (cursorCharIndex <= 1) {
+        return false;
+    }
+    return isWordOrInteriorChar(utf8CodepointAtIndex(surroundingUtf8, cursorCharIndex - 2));
+}
+
+inline bool shouldSkipAtCursor(std::string_view surroundingUtf8, uint32_t cursorCharIndex) {
+    if (cursorCharIndex == 0) {
+        return false;
+    }
+    return isWordOrInteriorChar(utf8CodepointAtIndex(surroundingUtf8, cursorCharIndex - 1));
 }
 
 inline char32_t usKeySymbol(uint32_t evdevCode, bool shifted, bool capsLock = false) {
@@ -395,7 +457,32 @@ struct Composition {
     std::vector<size_t> detectByteLengths;
     bool capturing = false;
     bool skipUntilBoundary = false;
+    bool sentenceDirty = false;
+    size_t lastCommittedWordChars = 0;
+    size_t lastCommittedBoundaryChars = 0;
     std::unordered_set<uint32_t> consumedKeys;
+
+    void noteCommitted(size_t wordChars, size_t boundaryChars) {
+        lastCommittedWordChars = wordChars;
+        lastCommittedBoundaryChars = boundaryChars;
+    }
+
+    void clearCommittedTracking() {
+        lastCommittedWordChars = 0;
+        lastCommittedBoundaryChars = 0;
+    }
+
+    bool handleEmptyBackspaceFallback() {
+        if (lastCommittedBoundaryChars > 0) {
+            --lastCommittedBoundaryChars;
+            return lastCommittedWordChars > 0;
+        }
+        if (lastCommittedWordChars > 0) {
+            --lastCommittedWordChars;
+            return lastCommittedWordChars > 0;
+        }
+        return false;
+    }
 
     bool detectHasAsciiUpper() const {
         for (unsigned char ch : detectText) {
@@ -456,6 +543,7 @@ struct Composition {
     void resetAll() {
         clear();
         skipUntilBoundary = false;
+        clearCommittedTracking();
     }
 
     int cursorByteOffset() const {

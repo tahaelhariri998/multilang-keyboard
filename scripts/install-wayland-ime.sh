@@ -123,6 +123,43 @@ Allow Overriding System XKB Settings=False
 EOF
 fi
 
+ensure_flag_line() {
+    local file="$1"
+    local flag="$2"
+    mkdir -p "$(dirname -- "$file")"
+    touch "$file"
+    if ! grep -Fxq "$flag" "$file" 2>/dev/null; then
+        printf '%s\n' "$flag" >> "$file"
+    fi
+}
+
+if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
+    ENV_DIR="$CONFIG_HOME/environment.d"
+    mkdir -p "$ENV_DIR"
+    cat > "$ENV_DIR/multilang-fcitx5.conf" <<'EOF'
+XMODIFIERS=@im=fcitx
+EOF
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user set-environment XMODIFIERS=@im=fcitx >/dev/null 2>&1 || true
+    fi
+
+    for pair in \
+        "google-chrome-stable:$CONFIG_HOME/chrome-flags.conf" \
+        "google-chrome:$CONFIG_HOME/chrome-flags.conf" \
+        "chromium:$CONFIG_HOME/chromium-flags.conf" \
+        "opencode-desktop:$CONFIG_HOME/opencode-desktop-flags.conf" \
+        "code:$CONFIG_HOME/code-flags.conf"; do
+        cmd="${pair%%:*}"
+        flag_file="${pair#*:}"
+        if command -v "$cmd" >/dev/null 2>&1; then
+            ensure_flag_line "$flag_file" "--enable-wayland-ime"
+            ensure_flag_line "$flag_file" "--wayland-text-input-version=3"
+        fi
+    done
+    ensure_flag_line "$CONFIG_HOME/electron-flags.conf" "--enable-wayland-ime"
+    ensure_flag_line "$CONFIG_HOME/electron-flags.conf" "--wayland-text-input-version=3"
+fi
+
 if [[ "${XDG_DESKTOP,,}" == *kde* ]] && [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] && \
     command -v kwriteconfig6 >/dev/null 2>&1; then
     # Stop Fcitx5 before writing profile/config so it cannot overwrite our edits on exit.

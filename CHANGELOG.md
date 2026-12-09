@@ -4,6 +4,45 @@
 
 ---
 
+## [1.3.0] - 2026-12-10
+
+### العربية
+
+#### الميزات والتحسينات الرئيسية
+- **تدقيق إملائي وسياقي محلي بالكامل على مستوى الكلمات والجمل** ([spellchecker.py](spellchecker.py)):
+  - محرك تدقيق محلي 100% دون اتصال بالإنترنت مبني على معاجم `wordfreq` المدمجة وفهرس SymSpell مع ترجيح قرب المفاتيح الفيزيائية (QWERTY وArabic 101) وتصحيح تكرار الحرف بالخطأ (`مههمة` ← `مهمة`، `proogram` ← `program`).
+  - تصحيح محافظ عالي الثقة للأخطاء الإملائية الشائعة والتلقائية في العربية والإنجليزية (`teh` ← `the`، `recieve` ← `receive`، `المتسفح` ← `المتصفح`، `البرناج` ← `البرنامج`، `لاكن` ← `لكن`، `اللوحه` ← `اللوحة`) مع حماية الأزواج اللغوية الصحيحة (`كتابه`، `مشكله`، `عمله`، `علي`، `الكاتبة`، `الوجه`، `المياه`، `اللذين`) والتشكيل والرموز البرمجية والروابط والأسماء.
+  - قواعد سياقية على مستوى الجملة: بداية الجملة الإنجليزية والضمير `I`، توافق `a`/`an`، عبارات `should/could/would have`، تكرار الكلمات، التعابير العربية الشائعة (`إن شاء الله`، `ما شاء الله`، `بما أن`، `بسم الله`)، وصل واو العطف (`و لكن` ← `ولكن`)، وتنظيف المسافات وعلامات الترقيم.
+  - التحكيم الذكي بين تبديل التخطيط والخطأ الإملائي داخل نفس اللغة (`thd` ← `the` و`عقى` ← `على` دون تبديل التخطيط)، بالإضافة إلى استعادة الكلمات العربية الثنائية سياقياً (`i,` ← `هو`، `td` ← `في`، `lk` ← `من`).
+- **إعدادات دائمة وواجهة بتبويبين («مدقق الجمل والنصوص»)** ([settings.py](settings.py)، [main.py](main.py)):
+  - حفظ خيارات مستقلة: تبديل اللغة التلقائي، التدقيق الإملائي أثناء الكتابة، سياق الجملة، والقاموس الشخصي.
+  - تبويب تفاعلي مخصص لتدقيق الجمل والفقرات والحافظة، مع تمييز الأخطاء واقتراحات بديلة وزر «تصحيح الكل» وإضافة كلمات للقاموس الشخصي، إضافةً إلى تبديل سريع من أيقونة شريط النظام.
+- **إصلاحات شاملة لبيئة KDE Wayland وFcitx5 وبروتوكول التصحيح** ([multilang.cpp](wayland/fcitx5/src/multilang.cpp)، [logic.hpp](wayland/fcitx5/src/logic.hpp)، [wayland_backend.py](wayland_backend.py)):
+  - إطلاق التصحيح قبل تمرير مفاتيح `Enter`/`Tab` (`finishWord`)، ومعالجة دقيقة لـ`BackSpace` الفارغ وأسهم التنقل عبر `SurroundingText` وحساب الكلمات المثبّتة (`handleEmptyBackspaceFallback`) حتى لا تتوقف الكلمة التالية عن الالتقاط.
+  - حفظ سياق الجملة أثناء التبديل التلقائي (`selfSwitching_`)، ورفع مهلة اتصال مقبس IPC المستمر إلى 300 ثانية مع تسجيل تشخيصي يحفظ الخصوصية، وإصلاح عدم تطابق تخطيط `KWin`/`Fcitx5` تلقائياً ([recognizer.py](recognizer.py)، [layout_switcher.py](layout_switcher.py)).
+  - ضبط أعلام `--enable-wayland-ime` لتطبيقات Chromium/Chrome/Electron و`XMODIFIERS=@im=fcitx` في [install-wayland-ime.sh](scripts/install-wayland-ime.sh)، وتحديث سكربتات التحقق والتشخيص والصيانة ([verify-all.sh](scripts/verify-all.sh)، [restart-daemon.py](scripts/restart-daemon.py)، [install-fcitx5-local.sh](scripts/install-fcitx5-local.sh)، [diagnose-wayland-live.py](scripts/diagnose-wayland-live.py)).
+  - احترام إشارة عدم تبديل اللغة (`switched=0` على Wayland وإلغاء البت `0x100` على Rust Windows) في [rust_backend.py](rust_backend.py) و[windows_backend.py](windows_backend.py) عندما يكون التعديل إملائياً فقط.
+
+---
+
+### English
+
+#### Major Features & Improvements
+- **100% Offline Arabic & English Word + Sentence Spellchecker** ([spellchecker.py](spellchecker.py)):
+  - Fast local SymSpell 1-delete engine over `wordfreq`'s bundled dictionaries with physical QWERTY / Arabic 101 key-proximity scoring and accidental doubled-letter repeat correction (`مههمة` → `مهمة`, `proogram` → `program`).
+  - Conservative auto-fix for unambiguous English and Arabic misspellings while protecting valid Arabic minimal pairs (`كتابه`, `مشكله`, `عمله`, `علي`, `اللذين`), diacritics, acronyms, URLs, filenames, and identifiers.
+  - Sentence-level checks (`check_text` / `correct_text` and live context): sentence-start capitalization, standalone `I`, `a`/`an` article agreement, `should/could/would have`, Arabic phrase normalization (`إن شاء الله`, `ما شاء الله`), detached `و` conjunction joining, duplicate word removal, and punctuation spacing.
+  - Smart arbitration in live typing so in-language 1-edit typos stay in the current language (`switch_layout=False`) rather than flipping keyboard layouts, plus Arabic sentence-context recovery for ambiguous 2-letter tokens (`i,` → `هو`, `td` → `في`, `lk` → `من`).
+- **Persistent Independent Settings & «مدقق الجمل والنصوص» GUI Tab** ([settings.py](settings.py), [main.py](main.py)):
+  - Persists `auto_layout_switch`, `spellcheck_enabled`, `spellcheck_sentence_context`, and `custom_dictionary` in user config (`settings.json`).
+  - Added a 2-tab `ttk.Notebook` interface with live spellcheck toggles, clipboard checking, inline highlighted text review, clickable suggestions, Fix All, Copy, Add-to-Dictionary, and synced system tray toggles.
+- **KDE Wayland Fcitx5 Reliability, IPC Keepalive & Packaging** ([multilang.cpp](wayland/fcitx5/src/multilang.cpp), [logic.hpp](wayland/fcitx5/src/logic.hpp), [wayland_backend.py](wayland_backend.py)):
+  - Trigger `finishWord` before forwarding `Return`/`Tab`, recover capture cleanly across empty `BackSpace` and cursor/navigation keys via `SurroundingText` and `handleEmptyBackspaceFallback`, preserve sentence context across self-triggered IM switches (`selfSwitching_`), and raise socket/client keepalive timeouts to 300s / 300ms with privacy-safe IPC debug logging.
+  - Recover lowercase/symbol US-to-Arabic layout typos even during temporary `KWin`/`Fcitx5` layout desync and auto-heal KWin XKB layout mismatch ([recognizer.py](recognizer.py), [layout_switcher.py](layout_switcher.py)).
+  - Configure Chromium/Chrome/Electron `--enable-wayland-ime` flags and `XMODIFIERS=@im=fcitx` in [install-wayland-ime.sh](scripts/install-wayland-ime.sh), add automation/diagnostic scripts ([verify-all.sh](scripts/verify-all.sh), [restart-daemon.py](scripts/restart-daemon.py), [install-fcitx5-local.sh](scripts/install-fcitx5-local.sh), [diagnose-wayland-live.py](scripts/diagnose-wayland-live.py)), and wire `switch_layout=False` across Windows Rust/Python ([rust_backend.py](rust_backend.py), [windows_backend.py](windows_backend.py)), X11 ([main.py](main.py)), and packaging ([multilang.spec](multilang.spec), [build-linux-release.sh](scripts/build-linux-release.sh), [install-linux.sh](scripts/install-linux.sh)).
+
+---
+
 ## [1.2.0] - 2026-12-09
 
 ### العربية

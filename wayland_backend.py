@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import socket
 import socketserver
 import stat
 import threading
+import time
 from pathlib import Path
+
+logger = logging.getLogger("multilang.wayland")
 
 
 def socket_path(name: str = "correction.sock") -> Path:
@@ -42,8 +46,10 @@ def show_running_instance(name: str | None = None) -> bool:
 
 
 class _RequestHandler(socketserver.StreamRequestHandler):
+    idle_timeout = 300.0
+
     def setup(self):
-        self.request.settimeout(2.0)
+        self.request.settimeout(self.idle_timeout)
         super().setup()
 
     def handle(self):
@@ -56,22 +62,35 @@ class _RequestHandler(socketserver.StreamRequestHandler):
                     return
                 if not line:
                     return
+                started_at = time.monotonic()
                 if len(line) > 8192 or not line.endswith(b"\n"):
                     self.wfile.write(b"ERR\n")
                     self.wfile.flush()
+                    logger.debug("IPC verb=ERR reason=oversize bytes=%d", len(line))
                     return
                 try:
                     request = line.decode("utf-8").rstrip("\n")
                 except UnicodeDecodeError:
                     self.wfile.write(b"ERR\n")
                     self.wfile.flush()
+                    logger.debug("IPC verb=ERR reason=utf8 bytes=%d", len(line))
                     continue
 
                 if request == "PING":
                     response = b"READY\n" if monitor.enabled else b"STOPPED\n"
+                    status = "READY" if monitor.enabled else "STOPPED"
+                    logger.debug(
+                        "IPC verb=PING status=%s elapsed_ms=%.2f",
+                        status,
+                        (time.monotonic() - started_at) * 1000.0,
+                    )
                 elif request == "STATE":
                     if not monitor.enabled:
                         response = b"STOPPED\n"
+                        logger.debug(
+                            "IPC verb=STATE status=STOPPED elapsed_ms=%.2f",
+                            (time.monotonic() - started_at) * 1000.0,
+                        )
                     else:
                         try:
                             language = monitor.current_wayland_language()
@@ -79,16 +98,41 @@ class _RequestHandler(socketserver.StreamRequestHandler):
                             language = None
                         tag = language if language in ("en", "ar") else "?"
                         response = f"READY\t{tag}\n".encode("ascii")
+                        logger.debug(
+                            "IPC verb=STATE status=READY layout=%s elapsed_ms=%.2f",
+                            tag,
+                            (time.monotonic() - started_at) * 1000.0,
+                        )
                 elif request == "SHOW":
                     show_window = getattr(monitor, "show_window", None)
                     if show_window is None:
                         response = b"ERR\n"
+                        status = "ERR"
                     else:
                         try:
                             show_window()
                             response = b"SHOWN\n"
+                            status = "SHOWN"
                         except Exception:
                             response = b"ERR\n"
+                            status = "ERR"
+                    logger.debug(
+                        "IPC verb=SHOW status=%s elapsed_ms=%.2f",
+                        status,
+                        (time.monotonic() - started_at) * 1000.0,
+                    )
+                elif request == "RESET":
+                    reset_fn = getattr(monitor, "reset_sentence", None)
+                    if reset_fn is not None:
+                        try:
+                            reset_fn()
+                        except Exception:
+                            pass
+                    response = b"OK\n"
+                    logger.debug(
+                        "IPC verb=RESET status=OK elapsed_ms=%.2f",
+                        (time.monotonic() - started_at) * 1000.0,
+                    )
                 elif request == "LANG":
                     try:
                         language = monitor.current_wayland_language()
@@ -98,39 +142,96 @@ class _RequestHandler(socketserver.StreamRequestHandler):
                         f"LANG\t{language}\n".encode("ascii")
                         if language in ("en", "ar") else b"NONE\n"
                     )
+                    logger.debug(
+                        "IPC verb=LANG status=%s elapsed_ms=%.2f",
+                        language if language in ("en", "ar") else "NONE",
+                        (time.monotonic() - started_at) * 1000.0,
+                    )
                 elif request.startswith("WORD\t"):
                     payload = request[5:]
                     if len(payload.encode("utf-8")) > 2048 or not payload:
                         self.wfile.write(b"ERR\n")
                         self.wfile.flush()
+                        logger.debug("IPC verb=WORD status=ERR reason=payload_size")
                         continue
-                    word, sep, source_layout = payload.partition("\t")
-                    if "\t" in source_layout or not word or (sep and source_layout not in ("en", "ar")):
+                    parts = payload.split("\t")
+                    word = parts[0]
+                    if len(parts) > 3 or not word:
                         self.wfile.write(b"ERR\n")
                         self.wfile.flush()
+                        logger.debug("IPC verb=WORD status=ERR reason=parts")
+                        continue
+                    raw_layout = parts[1] if len(parts) >= 2 else None
+                    if raw_layout is not None and raw_layout not in ("en", "ar", "?"):
+                        self.wfile.write(b"ERR\n")
+                        self.wfile.flush()
+                        logger.debug("IPC verb=WORD status=ERR reason=layout")
+                        continue
+                    source_layout = None if raw_layout in (None, "?") else raw_layout
+                    boundary = parts[2] if len(parts) == 3 else " "
+                    if len(parts) == 3 and len(boundary) != 1:
+                        self.wfile.write(b"ERR\n")
+                        self.wfile.flush()
+                        logger.debug("IPC verb=WORD status=ERR reason=boundary")
                         continue
                     try:
-                        if sep:
+                        if len(parts) == 1:
+                            result = monitor.correct_wayland_word(word)
+                        elif len(parts) == 2:
                             result = monitor.correct_wayland_word(word, source_layout=source_layout)
                         else:
-                            result = monitor.correct_wayland_word(word)
+                            try:
+                                result = monitor.correct_wayland_word(
+                                    word,
+                                    source_layout=source_layout,
+                                    boundary=boundary,
+                                )
+                            except TypeError:
+                                result = (
+                                    monitor.correct_wayland_word(word, source_layout=source_layout)
+                                    if source_layout is not None
+                                    else monitor.correct_wayland_word(word)
+                                )
                     except Exception:
                         result = None
                     if result is None:
                         response = b"NONE\n"
+                        logger.debug(
+                            "IPC verb=WORD layout=%s word_len=%d status=NONE elapsed_ms=%.2f",
+                            raw_layout or "?",
+                            len(word),
+                            (time.monotonic() - started_at) * 1000.0,
+                        )
                     else:
                         replacement, language, switched = result
                         # Replacements produced by the Arabic/English converter never
                         # contain tabs or line breaks; validate the wire format anyway.
                         if any(char in replacement for char in "\t\r\n"):
                             response = b"ERR\n"
+                            logger.debug(
+                                "IPC verb=WORD layout=%s word_len=%d status=ERR reason=ctrl",
+                                raw_layout or "?",
+                                len(word),
+                            )
                         else:
                             switch_state = "?" if switched is None else str(int(switched))
                             response = (
                                 f"FIX\t{language}\t{switch_state}\t{replacement}\n"
                             ).encode("utf-8")
+                            logger.debug(
+                                "IPC verb=WORD layout=%s word_len=%d status=FIX target=%s switch=%s elapsed_ms=%.2f",
+                                raw_layout or "?",
+                                len(word),
+                                language,
+                                switch_state,
+                                (time.monotonic() - started_at) * 1000.0,
+                            )
                 else:
                     response = b"ERR\n"
+                    logger.debug(
+                        "IPC verb=UNKNOWN status=ERR bytes=%d",
+                        len(line),
+                    )
                 self.wfile.write(response)
                 self.wfile.flush()
         except OSError:

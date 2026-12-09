@@ -119,6 +119,11 @@ class RecognizerRegressionTests(unittest.TestCase):
         self.assertEqual(recognizer.recognize("HELLO"), (None, None))
         self.assertEqual(recognizer.recognize("OK"), (None, None))
 
+        # Lowercase/symbol US-typed Arabic still recovers even if KWin/Fcitx5 desyncs source_layout='ar'.
+        self.assertEqual(recognizer.recognize("sghl", source_layout="ar"), ("سلام", "ar"))
+        self.assertEqual(recognizer.recognize("lvpfh", source_layout="ar"), ("مرحبا", "ar"))
+        self.assertEqual(recognizer.recognize("hgg,pm", source_layout="ar"), ("اللوحة", "ar"))
+
     def test_benchmark_zero_false_positives_and_high_recall(self):
         en_top3k = top_n_list("en", 3000)
         en_top10k = top_n_list("en", 10000)

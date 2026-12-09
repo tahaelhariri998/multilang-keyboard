@@ -14,11 +14,13 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 from PIL import Image, ImageDraw
 
 pystray = None
 
 import recognizer
+import spellchecker
 from layout_switcher import LayoutSwitcher
 from recognizer import (
     ARABIC_LAYOUT_SYMBOLS,
@@ -45,9 +47,10 @@ from recognizer import (
     zipf_frequency,
 )
 from rust_backend import RustKeyboardHook, _library_candidates
+from settings import AppSettings, load_settings, save_settings
 from windows_backend import WindowsKeyboardHook
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 logger = logging.getLogger("multilang")
 
@@ -176,6 +179,21 @@ def run_self_test() -> int:
         if observed != expected:
             failures.append(f"recognition mismatch for {sample!r}: expected {expected!r}, got {observed!r}")
 
+    settings_check = AppSettings()
+    if not (settings_check.auto_layout_switch and settings_check.spellcheck_enabled):
+        failures.append("default AppSettings flags appear invalid")
+
+    if zipf_frequency is not None:
+        if spellchecker.spellcheck_live_word("teh")[0] != "the":
+            failures.append("spellchecker live check failed for 'teh'")
+        if spellchecker.spellcheck_live_word("اللوحه")[0] != "اللوحة":
+            failures.append("spellchecker live check failed for 'اللوحه'")
+        sentence_check = spellchecker.check_text("a apple and teh wrold")
+        if sentence_check.corrected != "An apple and the world":
+            failures.append(
+                f"spellchecker sentence check mismatch: got {sentence_check.corrected!r}"
+            )
+
     if platform.system() == "Windows":
         dll_path = next((p for p in _library_candidates() if p.is_file()), None)
         if dll_path is None:
@@ -201,9 +219,24 @@ def run_self_test() -> int:
     return 0
 
 
+SENTENCE_RESET_SECONDS = 12.0
+CONTEXT_ARABIC_2LETTER: dict[str, str] = {
+    "i,": "هو",
+    "g,": "لو",
+    "h,": "او",
+    "td": "في",
+    "lk": "من",
+    "hk": "ان",
+    "bh": "لا",
+    "lh": "ما",
+    "gl": "لم",
+}
+
+
 class TypingMonitor:
-    def __init__(self, on_status):
+    def __init__(self, on_status, settings: AppSettings | None = None):
         self.on_status = on_status
+        self.settings = settings if settings is not None else AppSettings()
         self.switcher = LayoutSwitcher()
         self.listener = None
         self.mouse_listener = None
@@ -222,6 +255,10 @@ class TypingMonitor:
         self.pending_layout_switch_requested = False
         self.pending_language = None
         self.pending_hwnd = None
+        self.pending_correction_kind = "layout"
+        self._sentence_words: list[tuple[str, str]] = []
+        self._after_sentence_end = False
+        self._sentence_updated_at = 0.0
         self.layout_switch_lock = threading.Lock()
         self.wayland_server = None
         self.lock = threading.Lock()
@@ -231,6 +268,7 @@ class TypingMonitor:
         if self.enabled:
             return
         self.clear_buffer()
+        self.reset_sentence()
         if platform.system() == "Linux" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
             try:
                 # Wayland does not expose a process-wide keyboard hook. The Fcitx5
@@ -316,21 +354,25 @@ class TypingMonitor:
             with self._state_lock:
                 self.skip_until_boundary = False
                 self.clear_buffer()
+                self.reset_sentence()
 
     @staticmethod
     def _warm_language_model():
         if zipf_frequency is not None:
             zipf_frequency("hello", "en")
             zipf_frequency("مرحبا", "ar")
+            spellchecker.warm_up()
 
     def stop(self):
         with self._state_lock:
             self.enabled = False
             self.clear_buffer()
+            self.reset_sentence()
             self.pending_layout_switched = False
             self.pending_layout_switch_requested = False
             self.pending_language = None
             self.pending_hwnd = None
+            self.pending_correction_kind = "layout"
         if self.wayland_server is not None:
             try:
                 self.wayland_server.stop()
@@ -344,15 +386,156 @@ class TypingMonitor:
                 self.listener = None
         self.on_status("متوقف")
 
-    def correct_wayland_word(self, word: str, source_layout: str | None = None):
-        """Return a correction for the Fcitx5 module, which switches between AR/EN in-process."""
+    def reset_sentence(self):
+        with self._state_lock:
+            self._sentence_words.clear()
+            self._after_sentence_end = False
+            self._sentence_updated_at = 0.0
+
+    @staticmethod
+    def _infer_word_language(word: str, fallback: str | None = None) -> str | None:
+        if fallback in ("en", "ar"):
+            return fallback
+        if has_arabic(word):
+            return "ar"
+        if word.isascii() and any(ch.isalpha() for ch in word):
+            return "en"
+        return None
+
+    def _record_sentence_word(self, word: str, language: str | None, boundary: str):
+        _, core, suffix = spellchecker._split_outer_punctuation(word)
+        with self._state_lock:
+            lang = self._infer_word_language(core or word, language)
+            if core and lang is not None:
+                self._sentence_words.append((core, lang))
+                if len(self._sentence_words) > 12:
+                    self._sentence_words = self._sentence_words[-12:]
+            elif boundary in "\n\r\t":
+                self._sentence_words.clear()
+            self._after_sentence_end = (
+                boundary in (".", "!", "?", "؟", "\n", "\r")
+                or suffix.endswith((".", "!", "?", "؟"))
+            )
+            self._sentence_updated_at = time.monotonic()
+
+    def evaluate_word(
+        self,
+        word: str,
+        *,
+        boundary: str = " ",
+        source_layout: str | None = None,
+    ) -> tuple[str | None, str | None, bool, str]:
+        """Evaluate a completed word for layout switching, spelling, or sentence context."""
+        if not word:
+            return None, None, False, ""
+
+        now = time.monotonic()
+        with self._state_lock:
+            if (
+                self._sentence_updated_at
+                and now - self._sentence_updated_at > SENTENCE_RESET_SECONDS
+            ):
+                self._sentence_words.clear()
+                self._after_sentence_end = False
+            prev_words = list(self._sentence_words)
+            after_end = self._after_sentence_end
+            auto_layout = bool(self.settings.auto_layout_switch)
+            spell_enabled = bool(self.settings.spellcheck_enabled)
+            sentence_ctx = bool(self.settings.spellcheck_sentence_context)
+            custom_words = self.settings.custom_word_set()
+
+        if not auto_layout and not spell_enabled:
+            self._record_sentence_word(word, None, boundary)
+            return None, None, False, ""
+
+        spell_ready = zipf_frequency is not None
+        if spell_enabled and spell_ready and prev_words:
+            active_lang = prev_words[-1][1]
+            in_lang_fix = spellchecker.is_high_confidence_in_language_typo(
+                word,
+                active_lang,
+                custom_words=custom_words,
+            )
+            if in_lang_fix is not None:
+                self._record_sentence_word(in_lang_fix, active_lang, boundary)
+                return in_lang_fix, active_lang, False, "spelling"
+
+        if auto_layout:
+            replacement, target = self._recognize_word(word, source_layout=source_layout)
+            if replacement is not None and target is not None:
+                self._record_sentence_word(replacement, target, boundary)
+                return replacement, target, True, "layout"
+            if (
+                prev_words
+                and prev_words[-1][1] == "ar"
+                and word in CONTEXT_ARABIC_2LETTER
+            ):
+                ar_word = CONTEXT_ARABIC_2LETTER[word]
+                self._record_sentence_word(ar_word, "ar", boundary)
+                return ar_word, "ar", True, "layout"
+
+        if spell_enabled and spell_ready:
+            replacement, target, reason = spellchecker.spellcheck_live_word(
+                word,
+                prev_words=prev_words,
+                after_sentence_end=after_end,
+                sentence_context=sentence_ctx,
+                custom_words=custom_words,
+                source_layout=source_layout,
+            )
+            if replacement is not None and target is not None:
+                self._record_sentence_word(replacement, target, boundary)
+                return replacement, target, False, reason or "spelling"
+
+        self._record_sentence_word(word, None, boundary)
+        return None, None, False, ""
+
+    def correct_wayland_word(
+        self,
+        word: str,
+        source_layout: str | None = None,
+        boundary: str = " ",
+    ):
+        """Return a correction for the Fcitx5 module, switching layout only on layout fixes."""
         if not self.enabled or not word:
             return None
-        replacement, target = self._recognize_word(word, source_layout=source_layout)
+        replacement, target, switch_layout, kind = self.evaluate_word(
+            word,
+            boundary=boundary,
+            source_layout=source_layout,
+        )
         if replacement is None:
             return None
-        self.on_status("تم التصحيح — " + ("English" if target == "en" else "العربية"))
-        return replacement, target, True
+        if (
+            switch_layout
+            and target == "en"
+            and has_arabic(word)
+            and source_layout == "en"
+            and platform.system() == "Linux"
+            and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        ):
+            desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+            if "kde" in desktop or "plasma" in desktop:
+                threading.Thread(
+                    target=self._heal_kde_xkb_layout,
+                    args=("en",),
+                    name="MultilangKdeXkbHeal",
+                    daemon=True,
+                ).start()
+        if switch_layout:
+            self.on_status("تم التصحيح — " + ("English" if target == "en" else "العربية"))
+        elif kind == "sentence":
+            self.on_status("تم تصحيح الجملة إملائياً")
+        else:
+            self.on_status("تم تصحيح الكلمة إملائياً")
+        return replacement, target, switch_layout
+
+    def _heal_kde_xkb_layout(self, language: str):
+        try:
+            with self.layout_switch_lock:
+                self.switcher._switch_kde_xkb_only(language)
+        except Exception as exc:
+            logger.debug("KDE XKB desync heal raised: %s", exc)
 
     def current_wayland_language(self):
         if not self.enabled or platform.system() != "Linux":
@@ -435,6 +618,7 @@ class TypingMonitor:
             now = time.monotonic()
             if is_hashable and key in self._MODIFIER_KEYS:
                 self.clear_buffer()
+                self.reset_sentence()
                 self.skip_until_boundary = False
                 self.modifier_keys.add(key)
                 self._modifier_down_at = now
@@ -448,6 +632,7 @@ class TypingMonitor:
 
             if self.last_key_time and now - self.last_key_time > IDLE_RESET_SECONDS:
                 self.clear_buffer()
+                self.reset_sentence()
                 self.skip_until_boundary = False
             self.last_key_time = now
 
@@ -465,8 +650,11 @@ class TypingMonitor:
             elif self.skip_until_boundary and not self.buffer:
                 if char and all(c in self._WORD_BREAK_RESET_CHARS for c in char):
                     self.skip_until_boundary = False
+                    if char in (".", "!", "?", "؟", "\n", "\r"):
+                        self.reset_sentence()
                 elif key in (keyboard.Key.enter, keyboard.Key.tab, keyboard.Key.esc):
                     self.skip_until_boundary = False
+                    self.reset_sentence()
             elif char and all(self._is_word_char(c) for c in char):
                 self.buffer += char
                 self.buffer_units.append(char)
@@ -487,17 +675,21 @@ class TypingMonitor:
                     self.backspace_count = max(0, self.backspace_count - 1)
                 else:
                     self.skip_until_boundary = True
+                    self.reset_sentence()
             elif key in (keyboard.Key.enter, keyboard.Key.tab, keyboard.Key.esc):
                 self.clear_buffer()
+                self.reset_sentence()
                 self.skip_until_boundary = False
             elif key == keyboard.Key.delete or (char and any(c.isdigit() or c in self._IDENTIFIER_CONNECTORS for c in char)):
                 self.clear_buffer()
+                self.reset_sentence()
                 self.skip_until_boundary = True
             elif char and len(char) == 1 and not char.isdigit():
                 self.skip_until_boundary = char not in self._WORD_BREAK_RESET_CHARS
                 self._finish_word(char)
             else:
                 self.clear_buffer()
+                self.reset_sentence()
                 self.skip_until_boundary = True
 
     def _on_release(self, key):
@@ -562,7 +754,7 @@ class TypingMonitor:
             if not word:
                 return False
 
-        replacement, target = self._recognize_word(word)
+        replacement, target, switch_layout, kind = self.evaluate_word(word, boundary=boundary)
         if replacement is None:
             return False
 
@@ -571,9 +763,10 @@ class TypingMonitor:
                 return False
             self.busy = True
             self.pending_layout_switched = False
-            self.pending_layout_switch_requested = True
+            self.pending_layout_switch_requested = switch_layout
             self.pending_language = target
             self.pending_hwnd = hwnd
+            self.pending_correction_kind = kind
 
         try:
             queued = self.listener.queue_replacement(key_count, replacement + boundary)
@@ -584,6 +777,7 @@ class TypingMonitor:
                     self.pending_layout_switch_requested = False
                     self.pending_language = None
                     self.pending_hwnd = None
+                    self.pending_correction_kind = "layout"
                 self.on_status("فشل إدخال النص المصحح")
                 return False
             return True
@@ -594,6 +788,7 @@ class TypingMonitor:
                 self.pending_layout_switch_requested = False
                 self.pending_language = None
                 self.pending_hwnd = None
+                self.pending_correction_kind = "layout"
             self.on_status(f"فشل التصحيح: {exc}")
             return False
 
@@ -602,22 +797,29 @@ class TypingMonitor:
             switch_requested = self.pending_layout_switch_requested
             language = self.pending_language
             hwnd = self.pending_hwnd
+            kind = self.pending_correction_kind
             self.pending_layout_switched = False
             self.pending_layout_switch_requested = False
             self.pending_language = None
             self.pending_hwnd = None
+            self.pending_correction_kind = "layout"
             self.busy = False
 
         if not inserted:
             return
 
         enqueue = getattr(self.listener, "enqueue_layout_switch", None)
-        if enqueue is not None and language is not None:
+        if enqueue is not None and language is not None and switch_requested:
             enqueue(language, hwnd, switch_requested)
             return
 
         if not switch_requested or language is None:
-            self.on_status("تم تصحيح الكلمة")
+            if kind == "sentence":
+                self.on_status("تم تصحيح الجملة إملائياً")
+            elif kind == "spelling":
+                self.on_status("تم تصحيح الكلمة إملائياً")
+            else:
+                self.on_status("تم تصحيح الكلمة")
             return
 
         try:
@@ -640,11 +842,9 @@ class TypingMonitor:
             if not word:
                 return
 
-        replacement, target = self._recognize_word(word)
+        replacement, target, switch_requested, kind = self.evaluate_word(word, boundary=boundary)
         if replacement is None:
             return
-
-        switch_requested = True
 
         # X11 reports the key after it reaches the target window. Let the boundary
         # land, then replace the word and boundary together.
@@ -652,7 +852,7 @@ class TypingMonitor:
             self.busy = True
         threading.Thread(
             target=self._replace_typed_word,
-            args=(count + len(boundary), replacement + boundary, target, switch_requested),
+            args=(count + len(boundary), replacement + boundary, target, switch_requested, kind),
             daemon=True,
         ).start()
 
@@ -661,7 +861,12 @@ class TypingMonitor:
         return recognizer.recognize(word, zipf_fn=zipf_frequency, source_layout=source_layout)
 
     def _replace_typed_word(
-        self, key_count: int, replacement: str, target: str, switch_requested: bool
+        self,
+        key_count: int,
+        replacement: str,
+        target: str,
+        switch_requested: bool,
+        correction_kind: str = "layout",
     ):
         with self.lock:
             old_clipboard = None
@@ -699,7 +904,12 @@ class TypingMonitor:
                 if switched:
                     self.on_status("تم التصحيح — " + ("English" if target == "en" else "العربية"))
                 elif not switch_requested:
-                    self.on_status("تم تصحيح الكلمة")
+                    if correction_kind == "sentence":
+                        self.on_status("تم تصحيح الجملة إملائياً")
+                    elif correction_kind == "spelling":
+                        self.on_status("تم تصحيح الكلمة إملائياً")
+                    else:
+                        self.on_status("تم تصحيح الكلمة")
                 else:
                     language = "English" if target == "en" else "العربية"
                     self.on_status(
@@ -717,50 +927,377 @@ class TypingMonitor:
                     self.busy = False
 
 
+def _index_for_offset(text: str, offset: int) -> str:
+    line = text.count("\n", 0, offset) + 1
+    last_nl = text.rfind("\n", 0, offset)
+    col = offset - (last_nl + 1)
+    return f"{line}.{col}"
+
+
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("Multilang — تبديل تلقائي للغة")
-        self.root.geometry("440x260")
-        self.root.resizable(False, False)
-        self.monitor = TypingMonitor(self._set_status)
+        self.root.title("Multilang — تبديل اللغة والتدقيق الإملائي")
+        self.root.geometry("640x480")
+        self.root.minsize(560, 420)
+        self.root.resizable(True, True)
+        self.settings = load_settings()
+        self.monitor = TypingMonitor(self._set_status, settings=self.settings)
         self.monitor.show_window = lambda: self._on_tk(self.show_window)
         self.tray_icon = None
         self.tray_ready = None
+        self._current_issues: list[spellchecker.SpellIssue] = []
 
-        # Pre-warm wordfreq on a background thread so pressing Start stays snappy.
+        # Pre-warm wordfreq & spellchecker indexes on a background thread so Start stays snappy.
         threading.Thread(
             target=self.monitor._warm_language_model,
             name="MultilangModelWarmup",
             daemon=True,
         ).start()
 
-        tk.Label(root, text="Multilang", font=("Arial", 20, "bold")).pack(pady=(18, 4))
-        tk.Label(
-            root,
-            text=ui_text("يفحص كل كلمة عند المسافة؛ يصحح الكلمة عالية الثقة ويبدّل التخطيط فوراً، ويترك الكلمات الملتبسة كما هي."),
-            wraplength=390,
-            justify="center",
-        ).pack(pady=6)
-
+        self.auto_layout_var = tk.BooleanVar(value=self.settings.auto_layout_switch)
+        self.spellcheck_var = tk.BooleanVar(value=self.settings.spellcheck_enabled)
+        self.sentence_ctx_var = tk.BooleanVar(value=self.settings.spellcheck_sentence_context)
         self.status = tk.StringVar(value=ui_text("متوقف"))
-        tk.Label(root, textvariable=self.status, fg="#176b3a", wraplength=390).pack(pady=8)
+        self.dict_count_var = tk.StringVar()
+        self.checker_summary_var = tk.StringVar(
+            value=ui_text("أدخل نصاً أو الصقه ثم اضغط «تدقيق النص».")
+        )
 
-        controls = tk.Frame(root)
-        controls.pack(pady=5)
-        tk.Button(controls, text=ui_text("تشغيل"), width=12, command=self.start_background).pack(side="left", padx=6)
-        tk.Button(controls, text=ui_text("إيقاف"), width=12, command=self.stop_monitor).pack(side="left", padx=6)
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
 
-        tk.Label(
-            root,
-            text=ui_text("على Wayland يعمل في التطبيقات التي تدعم Fcitx5. بعض التطبيقات لا تسمح للنظام باعتراض الكتابة؛ جرّب جلسة X11 معها."),
-            font=("Arial", 9),
-            wraplength=390,
-            justify="center",
-            fg="#555555",
-        ).pack(side="bottom", pady=14)
+        self.monitor_tab = ttk.Frame(self.notebook, padding=12)
+        self.checker_tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.monitor_tab, text=ui_text("التبديل والتدقيق التلقائي"))
+        self.notebook.add(self.checker_tab, text=ui_text("مدقق الجمل والنصوص"))
+
+        self._build_monitor_tab()
+        self._build_checker_tab()
+        self._refresh_dict_label()
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _build_monitor_tab(self):
+        tk.Label(self.monitor_tab, text="Multilang", font=("Arial", 20, "bold")).pack(
+            pady=(4, 2)
+        )
+        tk.Label(
+            self.monitor_tab,
+            text=ui_text("تبديل تلقائي للوحة المفاتيح + تدقيق إملائي وسياقي دون إنترنت."),
+            justify="center",
+        ).pack(pady=(0, 6))
+
+        tk.Label(
+            self.monitor_tab,
+            textvariable=self.status,
+            fg="#176b3a",
+            justify="center",
+        ).pack(pady=4)
+
+        controls = ttk.Frame(self.monitor_tab)
+        controls.pack(pady=6)
+        ttk.Button(
+            controls, text=ui_text("تشغيل"), width=13, command=self.start_background
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            controls, text=ui_text("إيقاف"), width=13, command=self.stop_monitor
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            controls,
+            text=ui_text("تدقيق الحافظة"),
+            width=15,
+            command=self.check_clipboard_in_window,
+        ).pack(side="left", padx=5)
+
+        settings_box = ttk.LabelFrame(
+            self.monitor_tab, text=ui_text("خيارات التصحيح التلقائي"), padding=10
+        )
+        settings_box.pack(fill="x", pady=10, padx=6)
+
+        ttk.Checkbutton(
+            settings_box,
+            text=ui_text("تبديل اللغة تلقائياً عند الكتابة بالتخطيط الخاطئ"),
+            variable=self.auto_layout_var,
+            command=self._on_settings_changed,
+        ).pack(anchor="e", pady=2)
+        ttk.Checkbutton(
+            settings_box,
+            text=ui_text("التدقيق الإملائي التلقائي للكلمات أثناء الكتابة"),
+            variable=self.spellcheck_var,
+            command=self._on_settings_changed,
+        ).pack(anchor="e", pady=2)
+        ttk.Checkbutton(
+            settings_box,
+            text=ui_text("تصحيح سياق الجملة أثناء الكتابة (بداية الجملة والتعابير)"),
+            variable=self.sentence_ctx_var,
+            command=self._on_settings_changed,
+        ).pack(anchor="e", pady=2)
+
+        dict_row = ttk.Frame(settings_box)
+        dict_row.pack(fill="x", pady=(8, 0))
+        tk.Label(dict_row, textvariable=self.dict_count_var, fg="#444444").pack(
+            side="right", padx=4
+        )
+        self.clear_dict_btn = ttk.Button(
+            dict_row,
+            text=ui_text("مسح القاموس الشخصي"),
+            command=self._clear_custom_dictionary,
+        )
+        self.clear_dict_btn.pack(side="left", padx=4)
+
+        tk.Label(
+            self.monitor_tab,
+            text=ui_text("على Wayland يعمل مع Fcitx5، وعلى Windows وX11 يعمل على مستوى النظام."),
+            font=("Arial", 9),
+            fg="#555555",
+            justify="center",
+        ).pack(side="bottom", pady=4)
+
+    def _build_checker_tab(self):
+        toolbar = ttk.Frame(self.checker_tab)
+        toolbar.pack(fill="x", pady=(0, 6))
+        ttk.Button(
+            toolbar, text=ui_text("تدقيق النص"), command=self.run_text_check
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            toolbar, text=ui_text("لصق وتدقيق"), command=self.paste_and_check
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            toolbar, text=ui_text("تصحيح الكل"), command=self.fix_all_text
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            toolbar, text=ui_text("نسخ النص"), command=self.copy_checker_text
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            toolbar, text=ui_text("مسح"), command=self.clear_checker_text
+        ).pack(side="left", padx=3)
+
+        text_frame = ttk.Frame(self.checker_tab)
+        text_frame.pack(fill="both", expand=True)
+        self.checker_text = tk.Text(text_frame, height=8, wrap="word", undo=True)
+        text_scroll = ttk.Scrollbar(
+            text_frame, orient="vertical", command=self.checker_text.yview
+        )
+        self.checker_text.configure(yscrollcommand=text_scroll.set)
+        self.checker_text.pack(side="left", fill="both", expand=True)
+        text_scroll.pack(side="right", fill="y")
+
+        self.checker_text.tag_configure(
+            "layout_err", underline=True, foreground="#1d4ed8", background="#eff6ff"
+        )
+        self.checker_text.tag_configure(
+            "spelling_err", underline=True, foreground="#b91c1c", background="#fef2f2"
+        )
+        self.checker_text.tag_configure(
+            "sentence_err", underline=True, foreground="#b45309", background="#fffbeb"
+        )
+
+        tk.Label(
+            self.checker_tab,
+            textvariable=self.checker_summary_var,
+            fg="#176b3a",
+            anchor="e",
+        ).pack(fill="x", pady=(6, 2))
+
+        list_frame = ttk.Frame(self.checker_tab)
+        list_frame.pack(fill="both", expand=False)
+        self.issues_listbox = tk.Listbox(list_frame, height=5, exportselection=False)
+        list_scroll = ttk.Scrollbar(
+            list_frame, orient="vertical", command=self.issues_listbox.yview
+        )
+        self.issues_listbox.configure(yscrollcommand=list_scroll.set)
+        self.issues_listbox.pack(side="left", fill="both", expand=True)
+        list_scroll.pack(side="right", fill="y")
+        self.issues_listbox.bind("<<ListboxSelect>>", self._on_issue_selected)
+
+        self.suggestion_bar = ttk.Frame(self.checker_tab)
+        self.suggestion_bar.pack(fill="x", pady=(6, 0))
+
+    def _persist_settings(self):
+        try:
+            save_settings(self.settings)
+        except Exception as exc:
+            logger.debug("Failed to save settings: %s", exc)
+        if self.tray_icon:
+            try:
+                self.tray_icon.update_menu()
+            except Exception:
+                pass
+
+    def _on_settings_changed(self):
+        self.settings.auto_layout_switch = bool(self.auto_layout_var.get())
+        self.settings.spellcheck_enabled = bool(self.spellcheck_var.get())
+        self.settings.spellcheck_sentence_context = bool(self.sentence_ctx_var.get())
+        self._persist_settings()
+
+    def _refresh_dict_label(self):
+        count = len(self.settings.custom_dictionary)
+        self.dict_count_var.set(ui_text(f"القاموس الشخصي: {count} كلمة"))
+        if hasattr(self, "clear_dict_btn"):
+            state = "normal" if count else "disabled"
+            self.clear_dict_btn.configure(state=state)
+
+    def _clear_custom_dictionary(self):
+        self.settings.custom_dictionary = []
+        self._persist_settings()
+        self._refresh_dict_label()
+        if self.checker_text.get("1.0", "end-1c").strip():
+            self.run_text_check()
+
+    def _clear_suggestion_bar(self):
+        for child in self.suggestion_bar.winfo_children():
+            child.destroy()
+
+    def run_text_check(self):
+        text = self.checker_text.get("1.0", "end-1c")
+        for tag in ("layout_err", "spelling_err", "sentence_err"):
+            self.checker_text.tag_remove(tag, "1.0", "end")
+        self.issues_listbox.delete(0, "end")
+        self._clear_suggestion_bar()
+
+        if not text.strip():
+            self._current_issues = []
+            self.checker_summary_var.set(ui_text("أدخل نصاً أو الصقه ثم اضغط «تدقيق النص»."))
+            return
+
+        result = spellchecker.check_text(
+            text,
+            custom_words=self.settings.custom_word_set(),
+            check_layout=True,
+        )
+        self._current_issues = list(result.issues)
+        if not self._current_issues:
+            self.checker_summary_var.set(ui_text("النص سليم — لم يُعثر على أخطاء إملائية."))
+            return
+
+        kind_labels = {
+            "layout": "تخطيط",
+            "spelling": "إملاء",
+            "sentence": "جملة",
+        }
+        kind_tags = {
+            "layout": "layout_err",
+            "spelling": "spelling_err",
+            "sentence": "sentence_err",
+        }
+        for issue in self._current_issues:
+            s_idx = _index_for_offset(text, issue.start)
+            e_idx = _index_for_offset(text, issue.end)
+            self.checker_text.tag_add(kind_tags.get(issue.kind, "spelling_err"), s_idx, e_idx)
+            preview = " / ".join(issue.suggestions[:2]) if issue.suggestions else "—"
+            label = f"[{kind_labels.get(issue.kind, issue.kind)}] {issue.original} ← {preview}"
+            self.issues_listbox.insert("end", ui_text(label))
+
+        count = len(self._current_issues)
+        summary = (
+            "تم العثور على ملاحظة واحدة."
+            if count == 1
+            else f"تم العثور على {count} ملاحظات."
+        )
+        self.checker_summary_var.set(ui_text(summary))
+        self.issues_listbox.selection_set(0)
+        self._on_issue_selected()
+
+    def _selected_issue(self) -> spellchecker.SpellIssue | None:
+        sel = self.issues_listbox.curselection()
+        if not sel:
+            return None
+        idx = int(sel[0])
+        if 0 <= idx < len(self._current_issues):
+            return self._current_issues[idx]
+        return None
+
+    def _on_issue_selected(self, _event=None):
+        self._clear_suggestion_bar()
+        issue = self._selected_issue()
+        if issue is None:
+            return
+        text = self.checker_text.get("1.0", "end-1c")
+        s_idx = _index_for_offset(text, issue.start)
+        e_idx = _index_for_offset(text, issue.end)
+        self.checker_text.tag_remove("sel", "1.0", "end")
+        self.checker_text.tag_add("sel", s_idx, e_idx)
+        self.checker_text.see(s_idx)
+
+        for sugg in issue.suggestions[:3]:
+            display = ui_text(sugg) if has_arabic(sugg) else sugg
+            ttk.Button(
+                self.suggestion_bar,
+                text=display,
+                command=lambda rep=sugg, target=issue: self._apply_issue_suggestion(target, rep),
+            ).pack(side="left", padx=3)
+
+        if issue.kind == "spelling" and " " not in issue.original:
+            ttk.Button(
+                self.suggestion_bar,
+                text=ui_text("إضافة للقاموس"),
+                command=lambda word=issue.original: self._add_word_to_dict(word),
+            ).pack(side="right", padx=3)
+
+    def _apply_issue_suggestion(
+        self, issue: spellchecker.SpellIssue, replacement: str
+    ):
+        text = self.checker_text.get("1.0", "end-1c")
+        if text[issue.start : issue.end] != issue.original:
+            self.run_text_check()
+            return
+        s_idx = _index_for_offset(text, issue.start)
+        e_idx = _index_for_offset(text, issue.end)
+        self.checker_text.delete(s_idx, e_idx)
+        self.checker_text.insert(s_idx, replacement)
+        self.run_text_check()
+
+    def _add_word_to_dict(self, word: str):
+        if self.settings.add_custom_word(word):
+            self._persist_settings()
+            self._refresh_dict_label()
+        self.run_text_check()
+
+    def fix_all_text(self):
+        text = self.checker_text.get("1.0", "end-1c")
+        if not text.strip():
+            return
+        corrected = spellchecker.correct_text(
+            text,
+            custom_words=self.settings.custom_word_set(),
+            check_layout=True,
+        )
+        self.checker_text.delete("1.0", "end")
+        self.checker_text.insert("1.0", corrected)
+        self.run_text_check()
+
+    def paste_and_check(self):
+        try:
+            clip = pyperclip.paste() or ""
+        except Exception:
+            clip = ""
+        if clip:
+            self.checker_text.delete("1.0", "end")
+            self.checker_text.insert("1.0", clip)
+        self.run_text_check()
+
+    def copy_checker_text(self):
+        text = self.checker_text.get("1.0", "end-1c")
+        if not text:
+            return
+        try:
+            pyperclip.copy(text)
+            self.checker_summary_var.set(ui_text("تم نسخ النص إلى الحافظة."))
+        except Exception as exc:
+            self.checker_summary_var.set(ui_text(f"تعذّر النسخ: {exc}"))
+
+    def clear_checker_text(self):
+        self.checker_text.delete("1.0", "end")
+        self.issues_listbox.delete(0, "end")
+        self._clear_suggestion_bar()
+        self._current_issues = []
+        self.checker_summary_var.set(ui_text("أدخل نصاً أو الصقه ثم اضغط «تدقيق النص»."))
+
+    def check_clipboard_in_window(self):
+        self.show_window()
+        self.notebook.select(self.checker_tab)
+        self.paste_and_check()
 
     def start_background(self):
         self.monitor.start()
@@ -798,6 +1335,18 @@ class App:
         draw.text((18, 15), "M", fill="white", stroke_width=1)
         menu = pystray.Menu(
             pystray.MenuItem(ui_text("فتح Multilang"), self._tray_show, default=True),
+            pystray.MenuItem(ui_text("تدقيق النص في الحافظة"), self._tray_check_clipboard),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                ui_text("تبديل اللغة التلقائي"),
+                self._tray_toggle_layout,
+                checked=lambda _item: bool(self.settings.auto_layout_switch),
+            ),
+            pystray.MenuItem(
+                ui_text("التدقيق الإملائي التلقائي"),
+                self._tray_toggle_spellcheck,
+                checked=lambda _item: bool(self.settings.spellcheck_enabled),
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 lambda item: ui_text("إيقاف المراقبة" if self.monitor.enabled else "بدء المراقبة"),
@@ -822,6 +1371,23 @@ class App:
 
     def _tray_show(self, icon=None, item=None):
         self._on_tk(self.show_window)
+
+    def _tray_check_clipboard(self, icon=None, item=None):
+        self._on_tk(self.check_clipboard_in_window)
+
+    def _tray_toggle_layout(self, icon=None, item=None):
+        def _toggle():
+            self.auto_layout_var.set(not bool(self.settings.auto_layout_switch))
+            self._on_settings_changed()
+
+        self._on_tk(_toggle)
+
+    def _tray_toggle_spellcheck(self, icon=None, item=None):
+        def _toggle():
+            self.spellcheck_var.set(not bool(self.settings.spellcheck_enabled))
+            self._on_settings_changed()
+
+        self._on_tk(_toggle)
 
     def _tray_toggle(self, icon=None, item=None):
         self._on_tk(self._toggle_monitor)

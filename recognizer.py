@@ -384,7 +384,7 @@ def recognize(
             return word, "en"
         return None, None
 
-    if source_layout != "ar" and word.isascii() and all(char.lower() in ENGLISH_TO_ARABIC for char in word):
+    if word.isascii() and all(char.lower() in ENGLISH_TO_ARABIC for char in word):
         if normalized in ENGLISH_WORDS:
             return None, None
 

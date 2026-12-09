@@ -203,6 +203,59 @@ class WindowsBackendEnhancementTests(unittest.TestCase):
             hook.switch_queue.put(None)
             worker.join(timeout=2)
 
+    def test_windows_python_hook_spellcheck_skips_switch_and_resets_sentence(self):
+        statuses = []
+        monitor = main.TypingMonitor(statuses.append)
+        monitor.enabled = True
+        monitor.switcher.switch = Mock(return_value=True)
+
+        class FakeUser32:
+            def __init__(self):
+                self.hwnd = 55
+
+            def GetForegroundWindow(self):
+                return self.hwnd
+
+            def GetWindowThreadProcessId(self, _hwnd, _pid):
+                return 10
+
+            def GetKeyboardLayout(self, _tid):
+                return 0x0409
+
+            def GetKeyboardState(self, _state):
+                return 1
+
+            def GetAsyncKeyState(self, _vk):
+                return 0
+
+            def ToUnicodeEx(self, vk, _scan, _state, output, _cap, _flags, _layout):
+                output[0] = chr(vk).lower()
+                return 1
+
+        hook = WindowsKeyboardHook(monitor)
+        hook.user32 = FakeUser32()
+        hook.queue_replacement = Mock(return_value=True)
+        hook.enqueue_layout_switch = Mock()
+        monitor.listener = hook
+
+        monitor.buffer = "teh"
+        monitor.buffer_units = list("teh")
+        monitor.backspace_count = 3
+        self.assertTrue(monitor.finish_native_word(" ", hwnd=55))
+        self.assertFalse(monitor.pending_layout_switch_requested)
+        monitor.native_replacement_complete(True)
+        hook.enqueue_layout_switch.assert_not_called()
+        monitor.switcher.switch.assert_not_called()
+        self.assertEqual(statuses[-1], "تم تصحيح الكلمة إملائياً")
+
+        # Window change clears active sentence context.
+        monitor.evaluate_word("hello", boundary=".")
+        self.assertTrue(monitor._after_sentence_end)
+        hook.last_hwnd = 55
+        hook.user32.hwnd = 56
+        hook._handle_event(WM_KEYDOWN, SimpleNamespace(vkCode=ord("A"), scanCode=30))
+        self.assertFalse(monitor._after_sentence_end)
+
 
 class X11AndLayoutSwitcherTests(unittest.TestCase):
     def test_x11_replacement_pastes_before_switching_layout(self):
@@ -266,6 +319,38 @@ class X11AndLayoutSwitcherTests(unittest.TestCase):
             monitor._replace_typed_word(3, "hi ", "en", True)
 
         self.assertEqual(typed, ["hi "])
+
+    def test_spellcheck_fix_does_not_switch_layout_on_x11_or_rust(self):
+        statuses = []
+        monitor = main.TypingMonitor(statuses.append)
+        monitor.switcher.switch = Mock(return_value=True)
+
+        # Rust bridge preserves switch flag=0 for spelling fixes and 0x100 for layout fixes.
+        import ctypes
+        from rust_backend import RustKeyboardHook
+
+        bridge = RustKeyboardHook(monitor)
+        for word, expected_lang_bits in (("teh", 1), ("اثممخ", 0x101)):
+            raw = word.encode("utf-8")
+            wbuf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+            obuf = (ctypes.c_ubyte * 64)()
+            olen = ctypes.c_size_t()
+            tlang = ctypes.c_uint32()
+            res = bridge._correction_ref(
+                wbuf, len(raw), obuf, len(obuf), ctypes.pointer(olen), ctypes.pointer(tlang)
+            )
+            self.assertEqual(res, 1)
+            self.assertEqual(tlang.value, expected_lang_bits)
+
+        # X11 _finish_word passes switch_requested=False so layout switcher is not invoked.
+        with patch.object(main.keyboard, "Controller") as ctrl_cls, patch.object(
+            main.pyperclip, "paste", side_effect=RuntimeError("no xclip")
+        ), patch.object(main.time, "sleep"):
+            ctrl = Mock()
+            ctrl_cls.return_value = ctrl
+            monitor._replace_typed_word(3, "the ", "en", False, "spelling")
+        monitor.switcher.switch.assert_not_called()
+        self.assertEqual(statuses[-1], "تم تصحيح الكلمة إملائياً")
 
     def test_x11_on_press_excludes_digits_and_handles_two_char_backspace(self):
         monitor = main.TypingMonitor(lambda _status: None)
@@ -418,10 +503,82 @@ class WaylandServerAndCliTests(unittest.TestCase):
                     client.settimeout(1)
                     client.connect(str(server.path))
                     with client.makefile("rb") as reader:
-                        client.sendall(b"WORD\tHELLO\tar\nWORD\tHELLO\nWORD\tHELLO\tbad\n")
+                        client.sendall(
+                            b"WORD\tHELLO\tar\n"
+                            b"WORD\tHELLO\n"
+                            b"WORD\tHELLO\tbad\n"
+                            b"WORD\tteh\ten\t \n"
+                            b"WORD\tworld\ten\t.\n"
+                            b"WORD\tthis\ten\t \n"
+                            b"RESET\n"
+                            b"WORD\tthis\ten\t \n"
+                        )
                         self.assertEqual(reader.readline(), b"FIX\ten\t1\tHELLO\n")
                         self.assertEqual(reader.readline(), b"NONE\n")
                         self.assertEqual(reader.readline(), b"ERR\n")
+                        self.assertEqual(reader.readline(), b"FIX\ten\t0\tthe\n")
+                        self.assertEqual(reader.readline(), b"NONE\n")
+                        self.assertEqual(reader.readline(), b"FIX\ten\t0\tThis\n")
+                        self.assertEqual(reader.readline(), b"OK\n")
+                        self.assertEqual(reader.readline(), b"NONE\n")
+            finally:
+                server.stop()
+                if old_runtime is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old_runtime
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(socketserver, "ThreadingUnixStreamServer"),
+        "Unix domain socket server is POSIX-only",
+    )
+    def test_wayland_ipc_keepalive_context_two_letter_and_kde_xkb_heal(self):
+        self.assertGreaterEqual(wayland_backend._RequestHandler.idle_timeout, 60.0)
+        old_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        with tempfile.TemporaryDirectory() as runtime:
+            os.environ["XDG_RUNTIME_DIR"] = runtime
+            monitor = main.TypingMonitor(lambda _status: None)
+            monitor.enabled = True
+            # Standalone 2-letter token remains untouched; Arabic sentence context unlocks it.
+            self.assertEqual(monitor.evaluate_word("i,"), (None, None, False, ""))
+
+            healed = threading.Event()
+            healed_langs = []
+
+            def fake_heal(lang):
+                healed_langs.append(lang)
+                healed.set()
+                return True
+
+            monitor.switcher._switch_kde_xkb_only = fake_heal
+            with patch.dict(
+                os.environ,
+                {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "KDE"},
+            ), patch.object(platform, "system", return_value="Linux"):
+                res = monitor.correct_wayland_word("اثممخ", source_layout="en", boundary=" ")
+                self.assertEqual(res, ("hello", "en", True))
+                self.assertTrue(healed.wait(timeout=2))
+                self.assertEqual(healed_langs, ["en"])
+
+            server = WaylandCorrectionServer(monitor)
+            try:
+                server.start()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(5)
+                    client.connect(str(server.path))
+                    with client.makefile("rb") as reader:
+                        client.sendall(b"RESET\n")
+                        self.assertEqual(reader.readline(), b"OK\n")
+                        # Sleep past the old 2.0s server socket timeout to prove keepalive works.
+                        time.sleep(2.1)
+                        client.sendall(
+                            b"WORD\t\xd9\x87\xd8\xb0\xd8\xa7\tar\t \n"
+                            b"WORD\ti,\tar\t \n"
+                            b"WORD\t\xd8\xa7\xd8\xab\xd9\x85\xd9\x85\xd8\xae\tar\t \n"
+                        )
+                        self.assertEqual(reader.readline(), b"NONE\n")
+                        self.assertEqual(reader.readline(), "FIX\tar\t1\tهو\n".encode("utf-8"))
+                        self.assertEqual(reader.readline(), b"FIX\ten\t1\thello\n")
             finally:
                 server.stop()
                 if old_runtime is None:
@@ -446,6 +603,37 @@ class WaylandServerAndCliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 main.main_cli(["--version"])
             self.assertEqual(ctx.exception.code, 0)
+
+    def test_gui_app_settings_and_checker_tab_roundtrip(self):
+        import settings as settings_mod
+
+        try:
+            root = main.tk.Tk()
+            root.withdraw()
+        except Exception as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {settings_mod.CONFIG_DIR_ENV: tmpdir}):
+                app = main.App(root)
+                try:
+                    app.checker_text.insert("1.0", "teh wrold مرحبا")
+                    app.run_text_check()
+                    self.assertTrue(app._current_issues)
+
+                    app.fix_all_text()
+                    self.assertEqual(
+                        app.checker_text.get("1.0", "end-1c"),
+                        "The world مرحبا",
+                    )
+
+                    # Verify Arabic remains logical UTF-8 inside Text and custom dictionary.
+                    app.checker_text.delete("1.0", "end")
+                    app.checker_text.insert("1.0", "كلمهخاصه")
+                    app._add_word_to_dict("كلمهخاصه")
+                    self.assertIn("كلمهخاصه", app.settings.custom_dictionary)
+                finally:
+                    root.destroy()
 
 
 if __name__ == "__main__":

@@ -292,6 +292,7 @@ class WindowsKeyboardHook:
                 try:
                     self.skip_until_boundary = False
                     self.monitor.clear_buffer()
+                    self._reset_sentence()
                 except Exception:
                     pass
             return self.user32.CallNextHookEx(self.mouse_hook, n_code, w_param, l_param)
@@ -327,6 +328,11 @@ class WindowsKeyboardHook:
                 self.mouse_hook = None
             self.user32.UnhookWindowsHookEx(self.hook)
             self.hook = None
+
+    def _reset_sentence(self):
+        reset_fn = getattr(self.monitor, "reset_sentence", None)
+        if reset_fn is not None:
+            reset_fn()
 
     def _reconcile_stuck_keys(self, now: float, force: bool = False):
         if self.modifiers_down:
@@ -373,6 +379,7 @@ class WindowsKeyboardHook:
             self.modifiers_down.add(key)
             self.modifier_down_at = now
             self.monitor.clear_buffer()
+            self._reset_sentence()
             return False
 
         hwnd = self.user32.GetForegroundWindow() or 0
@@ -381,12 +388,14 @@ class WindowsKeyboardHook:
         if hwnd_changed or (self.last_key_time and now - self.last_key_time > IDLE_RESET_SECONDS):
             self.monitor.clear_buffer()
             self.skip_until_boundary = False
+            self._reset_sentence()
         self.last_key_time = now
 
         self._reconcile_stuck_keys(now, force=hwnd_changed)
         if self.modifiers_down & (VK_CONTROL_KEYS | VK_ALT_KEYS | VK_WINDOWS_KEYS):
             self.monitor.clear_buffer()
             self.skip_until_boundary = False
+            self._reset_sentence()
             return False
 
         if key == VK_SPACE:
@@ -398,11 +407,13 @@ class WindowsKeyboardHook:
         if key == VK_BACK:
             if not getattr(self.monitor, "buffer", ""):
                 self.skip_until_boundary = True
+                self._reset_sentence()
             self.monitor.native_backspace()
             return False
         if key == VK_DELETE or key in VK_NAVIGATION_KEYS or key in (VK_RETURN, VK_TAB, VK_ESCAPE):
             self.monitor.clear_buffer()
             self.skip_until_boundary = key == VK_DELETE or key in VK_NAVIGATION_KEYS
+            self._reset_sentence()
             return False
 
         char = self._translate_key(
@@ -423,6 +434,7 @@ class WindowsKeyboardHook:
         if not char or any(c.isdigit() for c in char):
             self.monitor.clear_buffer()
             self.skip_until_boundary = True
+            self._reset_sentence()
             return False
         if self.skip_until_boundary and not getattr(self.monitor, "buffer", ""):
             if all(c in WORD_BREAK_RESET_CHARS for c in char):
@@ -439,6 +451,7 @@ class WindowsKeyboardHook:
         elif any(c in IDENTIFIER_CONNECTORS for c in char):
             self.monitor.clear_buffer()
             self.skip_until_boundary = True
+            self._reset_sentence()
         elif len(char) == 1 and not char.isdigit():
             self.skip_until_boundary = char not in WORD_BREAK_RESET_CHARS
             suppress = self.monitor.finish_native_word(char, hwnd)
@@ -448,6 +461,7 @@ class WindowsKeyboardHook:
         else:
             self.monitor.clear_buffer()
             self.skip_until_boundary = True
+            self._reset_sentence()
         return False
 
     def _active_layout_id(self, hwnd) -> int:

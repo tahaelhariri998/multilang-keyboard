@@ -23,6 +23,8 @@ a = Analysis(
         "pystray._win32",
         "pystray._util.win32",
         "PIL.ImageWin",
+        "settings",
+        "spellchecker",
     ],
     hookspath=[],
     hooksconfig={},

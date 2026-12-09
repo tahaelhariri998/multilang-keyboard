@@ -14,6 +14,7 @@
 #include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/surroundingtext.h>
 #include <fcitx/text.h>
 
 #include <cerrno>
@@ -117,7 +118,7 @@ private:
         if (fd < 0) {
             return false;
         }
-        timeval timeout{0, 150000};
+        timeval timeout{0, 300000};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         address.sun_family = AF_UNIX;
@@ -227,10 +228,14 @@ void clearComposition(fcitx::InputContext *context, multilang::Composition &stat
 }
 
 void commitPending(fcitx::InputContext *context, multilang::Composition &state) {
+    const size_t committedChars = multilang::utf8CharCount(state.displayText);
     if (!state.displayText.empty()) {
         context->commitString(state.displayText);
     }
     clearComposition(context, state);
+    if (committedChars > 0) {
+        state.noteCommitted(committedChars, 0);
+    }
 }
 
 bool hasSensitiveCapability(const fcitx::InputContext *context) {
@@ -248,6 +253,13 @@ bool isIgnoredNonCharKey(fcitx::KeySym sym) {
            sym == FcitxKey_Scroll_Lock;
 }
 
+bool isCommitAndCorrectControlKey(fcitx::KeySym sym) {
+    return sym == FcitxKey_Return ||
+           sym == FcitxKey_KP_Enter ||
+           sym == FcitxKey_Tab ||
+           sym == FcitxKey_KP_Tab;
+}
+
 bool isBoundaryResetControlKey(fcitx::KeySym sym) {
     return sym == FcitxKey_Return ||
            sym == FcitxKey_KP_Enter ||
@@ -256,6 +268,34 @@ bool isBoundaryResetControlKey(fcitx::KeySym sym) {
            sym == FcitxKey_KP_Tab ||
            sym == FcitxKey_Escape;
 }
+
+bool isNavigationResetKey(fcitx::KeySym sym) {
+    return sym == FcitxKey_Up ||
+           sym == FcitxKey_Down ||
+           sym == FcitxKey_Home ||
+           sym == FcitxKey_End ||
+           sym == FcitxKey_Page_Up ||
+           sym == FcitxKey_Page_Down ||
+           sym == FcitxKey_KP_Up ||
+           sym == FcitxKey_KP_Down ||
+           sym == FcitxKey_KP_Home ||
+           sym == FcitxKey_KP_End ||
+           sym == FcitxKey_KP_Page_Up ||
+           sym == FcitxKey_KP_Page_Down;
+}
+
+bool isHorizontalCursorKey(fcitx::KeySym sym) {
+    return sym == FcitxKey_Left ||
+           sym == FcitxKey_Right ||
+           sym == FcitxKey_KP_Left ||
+           sym == FcitxKey_KP_Right;
+}
+
+struct ScopedFlagReset {
+    bool &flag;
+    explicit ScopedFlagReset(bool &target) : flag(target) { flag = true; }
+    ~ScopedFlagReset() { flag = false; }
+};
 
 class MultilangModule : public fcitx::AddonInstance {
 public:
@@ -296,11 +336,22 @@ private:
         return context->propertyFor(&factory_)->comp;
     }
 
+    void notifySentenceReset(multilang::Composition &state) {
+        if (!state.sentenceDirty) {
+            return;
+        }
+        state.sentenceDirty = false;
+        std::string ignored;
+        client_.request("RESET", ignored);
+    }
+
     void onReset(fcitx::ResetEvent &event) {
         auto *context = event.inputContext();
         auto &state = contextState(context);
         if (!state.capturing && state.displayText.empty()) {
             state.skipUntilBoundary = false;
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
             return;
         }
         if (context->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit)) {
@@ -309,6 +360,8 @@ private:
             commitPending(context, state);
         }
         state.skipUntilBoundary = false;
+        state.clearCommittedTracking();
+        notifySentenceReset(state);
     }
 
     void onFocusOut(fcitx::FocusOutEvent &event) {
@@ -316,6 +369,8 @@ private:
         auto &state = contextState(context);
         if (!state.capturing && state.displayText.empty()) {
             state.skipUntilBoundary = false;
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
             return;
         }
         if (context->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit)) {
@@ -324,6 +379,8 @@ private:
             commitPending(context, state);
         }
         state.skipUntilBoundary = false;
+        state.clearCommittedTracking();
+        notifySentenceReset(state);
     }
 
     void onSwitchInputMethod(fcitx::InputContextSwitchInputMethodEvent &event) {
@@ -333,6 +390,10 @@ private:
             commitPending(context, state);
         }
         state.skipUntilBoundary = false;
+        if (!selfSwitching_) {
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
+        }
     }
 
     void onKeyEvent(fcitx::KeyEvent &event) {
@@ -385,13 +446,24 @@ private:
                 commitPending(context, state);
             }
             state.skipUntilBoundary = false;
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
             return;
         }
 
         if (srcKey.sym() == FcitxKey_BackSpace || event.key().check(FcitxKey_BackSpace)) {
             if (!state.capturing || state.displayText.empty()) {
                 state.capturing = false;
-                state.skipUntilBoundary = true;
+                if (context->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
+                    context->surroundingText().isValid()) {
+                    const auto &st = context->surroundingText();
+                    state.skipUntilBoundary = multilang::shouldSkipAfterEmptyBackspace(
+                        st.text(), st.cursor(), st.anchor());
+                    state.clearCommittedTracking();
+                } else {
+                    state.skipUntilBoundary = state.handleEmptyBackspaceFallback();
+                }
+                notifySentenceReset(state);
                 return;
             }
             state.backspace();
@@ -403,10 +475,51 @@ private:
 
         const char32_t observed = fcitx::Key::keySymToUnicode(srcKey.sym());
         if (observed < 0x20 || observed == 0x7F) {
+            const fcitx::KeySym sym = srcKey.sym();
+            if (isCommitAndCorrectControlKey(sym)) {
+                if (state.capturing && !state.displayText.empty()) {
+                    finishWord(context, state, "", activeIm, activeLang);
+                }
+                state.skipUntilBoundary = false;
+                state.clearCommittedTracking();
+                notifySentenceReset(state);
+                return;
+            }
+            if (isBoundaryResetControlKey(sym) || isNavigationResetKey(sym)) {
+                if (state.capturing) {
+                    commitPending(context, state);
+                }
+                state.skipUntilBoundary = false;
+                state.clearCommittedTracking();
+                notifySentenceReset(state);
+                return;
+            }
+            if (isHorizontalCursorKey(sym)) {
+                if (state.capturing) {
+                    commitPending(context, state);
+                }
+                state.clearCommittedTracking();
+                if (context->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
+                    context->surroundingText().isValid()) {
+                    const auto &st = context->surroundingText();
+                    const bool movingLeft =
+                        (sym == FcitxKey_Left || sym == FcitxKey_KP_Left);
+                    const uint32_t nextCur =
+                        movingLeft ? (st.cursor() > 0 ? st.cursor() - 1 : 0) : st.cursor() + 1;
+                    state.skipUntilBoundary =
+                        multilang::shouldSkipAtCursor(st.text(), nextCur);
+                } else {
+                    state.skipUntilBoundary = true;
+                }
+                notifySentenceReset(state);
+                return;
+            }
             if (state.capturing) {
                 commitPending(context, state);
             }
-            state.skipUntilBoundary = !isBoundaryResetControlKey(srcKey.sym());
+            state.skipUntilBoundary = true;
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
             return;
         }
 
@@ -416,6 +529,8 @@ private:
                 commitPending(context, state);
             }
             state.skipUntilBoundary = true;
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
             return;
         }
 
@@ -477,6 +592,8 @@ private:
         if (multilang::isIdentifierConnector(observed)) {
             commitPending(context, state);
             state.skipUntilBoundary = true;
+            state.clearCommittedTracking();
+            notifySentenceReset(state);
             return;
         }
 
@@ -491,6 +608,7 @@ private:
 
         commitPending(context, state);
         state.skipUntilBoundary = !multilang::isWordBreakResetCharacter(observed);
+        state.clearCommittedTracking();
     }
 
     void finishWord(fcitx::InputContext *context, multilang::Composition &state,
@@ -499,19 +617,25 @@ private:
         std::string replacement;
         std::string targetLanguage;
         bool fixed = false;
+        bool switchLayout = false;
 
-        if (multilang::utf8CharCount(state.detectText) >= 2) {
+        if (multilang::utf8CharCount(state.detectText) >= 1) {
             std::string payload = "WORD\t" + state.detectText;
-            if (state.displayText != state.detectText &&
-                (activeLang == "en" || activeLang == "ar")) {
+            const std::string_view layoutTag =
+                (activeLang == "en" || activeLang == "ar") ? activeLang : std::string_view("?");
+            payload.push_back('\t');
+            payload.append(layoutTag);
+            if (!boundary.empty() && boundary.find_first_of("\t\r\n") == std::string::npos) {
                 payload.push_back('\t');
-                payload.append(activeLang);
+                payload.append(boundary);
             }
             std::string response;
             if (client_.request(payload, response)) {
+                state.sentenceDirty = true;
                 if (auto parsed = multilang::parseFixResponse(response)) {
                     replacement = std::move(parsed->replacement);
                     targetLanguage = std::move(parsed->language);
+                    switchLayout = parsed->switched != "0";
                     fixed = true;
                 }
             } else {
@@ -519,11 +643,15 @@ private:
             }
         }
 
-        const std::string committed = (fixed ? replacement : state.displayText) + boundary;
+        const std::string &wordText = fixed ? replacement : state.displayText;
+        const size_t committedWordChars = multilang::utf8CharCount(wordText);
+        const size_t committedBoundaryChars = multilang::utf8CharCount(boundary);
+        const std::string committed = wordText + boundary;
         clearComposition(context, state);
         context->commitString(committed);
+        state.noteCommitted(committedWordChars, committedBoundaryChars);
 
-        if (fixed && instance_) {
+        if (fixed && switchLayout && instance_) {
             std::vector<std::string> ims;
             const auto &groupItems =
                 instance_->inputMethodManager().currentGroup().inputMethodList();
@@ -534,6 +662,7 @@ private:
             const std::string targetIm =
                 multilang::findTargetKeyboardIm(ims, targetLanguage);
             if (!targetIm.empty() && targetIm != activeIm) {
+                ScopedFlagReset guard(selfSwitching_);
                 instance_->setCurrentInputMethod(context, targetIm, false);
             }
         }
@@ -544,6 +673,7 @@ private:
         [](fcitx::InputContext &) { return new MultilangState; }};
     std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>> connections_;
     ServiceClient client_;
+    bool selfSwitching_ = false;
 };
 
 class MultilangModuleFactory : public fcitx::AddonFactory {

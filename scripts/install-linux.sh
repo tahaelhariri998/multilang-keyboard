@@ -74,6 +74,8 @@ if [[ "$ROOT_DIR" != "$RESOLVED_INSTALL" ]]; then
     cp -f \
         "$ROOT_DIR/main.py" \
         "$ROOT_DIR/recognizer.py" \
+        "$ROOT_DIR/settings.py" \
+        "$ROOT_DIR/spellchecker.py" \
         "$ROOT_DIR/layout_switcher.py" \
         "$ROOT_DIR/wayland_backend.py" \
         "$ROOT_DIR/windows_backend.py" \
