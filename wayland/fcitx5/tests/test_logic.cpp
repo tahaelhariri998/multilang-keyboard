@@ -86,6 +86,33 @@ int main() {
 
         char q = shiftedPhysicalUsLetter(0x061F, 53 + 8, true, false, true);
         CHECK(q == 0);
+
+        // Unambiguous shifted symbols ('×' for 'O', '÷' for 'I') work mid-word ("iOS", "OK"),
+        // and '،' ('K') follows once an ASCII uppercase letter is already present in detectText.
+        Composition ios;
+        ios.append("ه", "ه");
+        char midO = shiftedPhysicalUsLetter(0x00D7 /* × */, 24 + 8, true, false,
+                                            ios.displayText.empty() || ios.detectHasAsciiUpper());
+        CHECK(midO == 'O');
+
+        Composition ok;
+        ok.append("×", std::string(1, midO));
+        CHECK(ok.detectHasAsciiUpper());
+        char midK = shiftedPhysicalUsLetter(0x060C /* ، */, 37 + 8, true, false,
+                                            ok.displayText.empty() || ok.detectHasAsciiUpper());
+        CHECK(midK == 'K');
+        ok.append("،", std::string(1, midK));
+        CHECK(ok.detectText == "OK");
+
+        // Skip-until-boundary state tracking and word break resets.
+        ok.skipUntilBoundary = true;
+        CHECK(isIdentifierConnector(U'_'));
+        CHECK(isIdentifierConnector(U'@'));
+        CHECK(isWordBreakResetCharacter(U' '));
+        CHECK(!isWordBreakResetCharacter(U'.'));
+        ok.resetAll();
+        CHECK(!ok.skipUntilBoundary);
+        CHECK(ok.displayText.empty());
     }
 
     // 6. Backspace keeps displayText and detectText synchronized and clears capturing when empty.
@@ -130,7 +157,10 @@ int main() {
         CHECK(keyboardImLanguage("keyboard-us") == "en");
         CHECK(keyboardImLanguage("keyboard-us-intl") == "en");
         CHECK(keyboardImLanguage("keyboard-gb") == "en");
+        CHECK(keyboardImLanguage("keyboard-en") == "en");
+        CHECK(keyboardImLanguage("keyboard-ie") == "en");
         CHECK(keyboardImLanguage("keyboard-ara") == "ar");
+        CHECK(keyboardImLanguage("keyboard-ar") == "ar");
         CHECK(keyboardImLanguage("keyboard-ara-digits") == "ar");
         CHECK(keyboardImLanguage("keyboard-sy") == "ar");
         CHECK(keyboardImLanguage("keyboard-eg") == "ar");

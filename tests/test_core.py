@@ -59,14 +59,14 @@ class ConversionTests(unittest.TestCase):
     def test_arabic_punctuation_keys_are_kept_inside_mislaid_words(self):
         self.assertEqual(main.TypingMonitor._recognize("hgg,pm"), ("اللوحة", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("fa;g"), ("بشكل", "ar"))
-        self.assertEqual(main.TypingMonitor._recognize("hgho'hx"), (None, None))
+        self.assertEqual(main.TypingMonitor._recognize("hgho'hx"), ("الاخطاء", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("ال;edv"), ("الكثير", "ar"))
         self.assertEqual(main.TypingMonitor._recognize(";ما"), ("كما", "ar"))
-        self.assertEqual(main.TypingMonitor._recognize("hg,h[ihj"), (None, None))
+        self.assertEqual(main.TypingMonitor._recognize("hg,h[ihj"), ("الواجهات", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("d[f"), ("يجب", "ar"))
-        self.assertEqual(main.TypingMonitor._recognize("df]g"), (None, None))
+        self.assertEqual(main.TypingMonitor._recognize("df]g"), ("يبدل", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("gghk;gd.dm"), (None, None))
-        self.assertEqual(main.TypingMonitor._recognize("hk;gd.dm"), (None, None))
+        self.assertEqual(main.TypingMonitor._recognize("hk;gd.dm"), ("انكليزية", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("h`h"), ("اذا", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("lu]g"), ("معدل", "ar"))
         self.assertEqual(main.TypingMonitor._recognize("erm"), (None, None))
@@ -143,10 +143,10 @@ class ConversionTests(unittest.TestCase):
 
     def test_ambiguous_word_is_not_corrected_or_switched(self):
         monitor = main.TypingMonitor(lambda _status: None)
-        self.assertEqual(monitor._recognize_word("hg,h[ihj"), (None, None))
+        self.assertEqual(monitor._recognize_word("erm"), (None, None))
         monitor.switcher.switch = Mock()
         monitor.enabled = True
-        monitor.buffer = "hg,h[ihj"
+        monitor.buffer = "erm"
         monitor.buffer_units = list(monitor.buffer)
         monitor.backspace_count = len(monitor.buffer)
         self.assertFalse(monitor.finish_native_word(" ", hwnd=123))

@@ -34,39 +34,86 @@ ctest --test-dir "$ROOT_DIR/build/fcitx5" --output-on-failure
 sudo rm -f /usr/share/fcitx5/addon/multilang-addon.conf /usr/share/fcitx5/inputmethod/multilang.conf
 sudo cmake --install "$ROOT_DIR/build/fcitx5"
 
+LAUNCHER_DESKTOP="/usr/share/applications/fcitx5-wayland-launcher.desktop"
+for candidate in \
+    /usr/share/applications/fcitx5-wayland-launcher.desktop \
+    /usr/share/applications/org.fcitx.Fcitx5.desktop; do
+    if [[ -f "$candidate" ]]; then
+        LAUNCHER_DESKTOP="$candidate"
+        break
+    fi
+done
+
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 XDG_DESKTOP="${XDG_CURRENT_DESKTOP:-}"
 if [[ "${XDG_DESKTOP,,}" == *kde* ]] && command -v kwriteconfig6 >/dev/null 2>&1; then
     kwriteconfig6 --file kwinrc \
         --group Wayland --key InputMethod \
-        /usr/share/applications/fcitx5-wayland-launcher.desktop --notify
+        "$LAUNCHER_DESKTOP" --notify
+
+    # Unbind KDE's Alt+Shift layout shortcut so Fcitx5 handles it without conflict.
+    kwriteconfig6 --file kglobalshortcutsrc \
+        --group "KDE Keyboard Layout Switcher" \
+        --key "Switch to Next Keyboard Layout" \
+        "none,Meta+Alt+K,Switch to Next Keyboard Layout"
+    if command -v gdbus >/dev/null 2>&1; then
+        gdbus call --session --dest org.kde.kglobalaccel \
+            --object-path /kglobalaccel \
+            --method org.kde.KGlobalAccel.setForeignShortcutKeys \
+            "['KDE Keyboard Layout Switcher', 'Switch to Next Keyboard Layout', 'Keyboard Layout Switcher', 'Switch to Next Keyboard Layout']" \
+            "@a(ai) []" >/dev/null 2>&1 || true
+    fi
 
     if command -v kreadconfig6 >/dev/null 2>&1; then
         LAYOUTS="$(kreadconfig6 --file "$CONFIG_HOME/kxkbrc" \
             --group Layout --key LayoutList --default us)"
-        case ",$LAYOUTS," in
-            *,us,*) ;;
-            *) LAYOUTS="${LAYOUTS:+$LAYOUTS,}us" ;;
-        esac
-        case ",$LAYOUTS," in
-            *,ara,*) ;;
-            *) LAYOUTS="${LAYOUTS:+$LAYOUTS,}ara" ;;
-        esac
+        LAYOUTS="$(python3 -c '
+import sys
+items = [x.strip() for x in sys.argv[1].split(",") if x.strip()]
+rest = [x for x in items if x not in ("us", "ara")]
+print(",".join(["us", "ara", *rest]))
+' "$LAYOUTS")"
         kwriteconfig6 --file "$CONFIG_HOME/kxkbrc" \
             --group Layout --key Use true
         kwriteconfig6 --file "$CONFIG_HOME/kxkbrc" \
             --group Layout --key LayoutList "$LAYOUTS"
 
-        # Let Fcitx5 own Alt+Shift switching so KDE and Fcitx5 never fight.
+        # Strip XKB group toggles so KWin and Fcitx5 never double-switch.
         OPTIONS="$(kreadconfig6 --file "$CONFIG_HOME/kxkbrc" \
             --group Layout --key Options --default '')"
         NEW_OPTIONS="$(python3 -c '
 import sys
-opts = [o for o in sys.argv[1].split(",") if o and o != "grp:alt_shift_toggle"]
+opts = [o for o in sys.argv[1].split(",") if o and not o.startswith("grp:")]
 print(",".join(opts))
 ' "$OPTIONS")"
         kwriteconfig6 --file "$CONFIG_HOME/kxkbrc" \
             --group Layout --key Options "$NEW_OPTIONS"
+        kwriteconfig6 --file "$CONFIG_HOME/kxkbrc" \
+            --group Layout --key LayoutList "$LAYOUTS" --notify
+    fi
+
+    if command -v dbus-send >/dev/null 2>&1; then
+        dbus-send --session --type=signal /kxkbrc org.kde.keyboard.reloadConfig >/dev/null 2>&1 || true
+    fi
+    if command -v gdbus >/dev/null 2>&1; then
+        US_IDX="$(gdbus call --session --dest org.kde.keyboard \
+            --object-path /Layouts --method org.kde.KeyboardLayouts.getLayoutsList 2>/dev/null | \
+            python3 -c '
+import ast, sys
+try:
+    groups = ast.literal_eval(sys.stdin.read().strip())[0]
+    for i, item in enumerate(groups):
+        if item and item[0].split("(", 1)[0] in ("us", "gb", "uk", "en"):
+            print(i)
+            break
+except Exception:
+    pass
+' || true)"
+        if [[ -n "$US_IDX" ]]; then
+            gdbus call --session --dest org.kde.keyboard \
+                --object-path /Layouts \
+                --method org.kde.KeyboardLayouts.setLayout "$US_IDX" >/dev/null 2>&1 || true
+        fi
     fi
 
     WAYLAND_CONFIG="$CONFIG_HOME/fcitx5/conf/wayland.conf"
@@ -94,15 +141,17 @@ fi
 cat > "$FCITX_CONFIG" <<'EOF'
 [Hotkey]
 EnumerateWithTriggerKeys=True
-ModifierOnlyKeyTimeout=250
+ModifierOnlyKeyTimeout=-1
 
 [Hotkey/TriggerKeys]
 0=Alt+Shift_L
 1=Alt+Shift_R
 2=Shift+Alt_L
 3=Shift+Alt_R
-4=Control+space
-5=Super+space
+4=Shift+Meta_L
+5=Shift+Meta_R
+6=Control+space
+7=Super+space
 
 [Hotkey/AltTriggerKeys]
 
@@ -148,7 +197,7 @@ chmod 600 "$PROFILE"
 if [[ "${XDG_DESKTOP,,}" == *kde* ]] && [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] && \
     command -v kwriteconfig6 >/dev/null 2>&1; then
     kwriteconfig6 --file kwinrc --group Wayland --key InputMethod \
-        /usr/share/applications/fcitx5-wayland-launcher.desktop --notify
+        "$LAUNCHER_DESKTOP" --notify
     sleep 1.5
 elif command -v fcitx5 >/dev/null 2>&1; then
     fcitx5 -d >/dev/null 2>&1 || true

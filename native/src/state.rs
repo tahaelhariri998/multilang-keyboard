@@ -11,9 +11,16 @@ pub struct PendingReplacement {
     pub target_language: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedUnit {
+    pub text: String,
+    pub display_backspaces: usize,
+}
+
 #[derive(Default)]
 pub struct HookState {
-    pub typed_chars: Vec<char>,
+    pub typed_units: Vec<TypedUnit>,
+    pub skip_until_boundary: bool,
     pub last_hwnd: isize,
     pub last_key_time: Option<Instant>,
     pub modifiers: HashSet<u32>,
@@ -27,43 +34,120 @@ impl HookState {
         if self.last_hwnd != hwnd {
             self.last_hwnd = hwnd;
             self.clear_word();
+            self.skip_until_boundary = false;
         } else if self
             .last_key_time
             .is_some_and(|last| now.saturating_duration_since(last) > IDLE_RESET_DURATION)
         {
             self.clear_word();
+            self.skip_until_boundary = false;
         }
         self.last_key_time = Some(now);
     }
 
     pub fn push_text(&mut self, text: &str) {
-        self.typed_chars.extend(text.chars());
+        self.push_text_with_backspaces(text, text.chars().count());
+    }
+
+    pub fn push_text_with_backspaces(&mut self, text: &str, display_backspaces: usize) {
+        let mut chars = text.chars();
+        if let Some(first) = chars.next() {
+            if chars.next().is_none() {
+                self.typed_units.push(TypedUnit {
+                    text: first.to_string(),
+                    display_backspaces: display_backspaces.max(1),
+                });
+                return;
+            }
+        }
+        let unit_count = text.chars().count();
+        if unit_count == 0 {
+            return;
+        }
+        if display_backspaces == unit_count {
+            for ch in text.chars() {
+                self.typed_units.push(TypedUnit {
+                    text: ch.to_string(),
+                    display_backspaces: 1,
+                });
+            }
+        } else {
+            self.typed_units.push(TypedUnit {
+                text: text.to_owned(),
+                display_backspaces: display_backspaces.max(1),
+            });
+        }
     }
 
     pub fn backspace(&mut self) {
-        self.typed_chars.pop();
+        let Some(last) = self.typed_units.last_mut() else {
+            return;
+        };
+        if last.display_backspaces > 1 {
+            let char_len = last.text.chars().count();
+            if char_len > 1 {
+                last.text.pop();
+                last.display_backspaces -= 1;
+                return;
+            }
+            if matches!(last.text.as_str(), "G" | "T" | "B") && last.display_backspaces == 2 {
+                // Deleting 'أ'/'إ'/'آ' from shifted Windows Arabic ligature "لأ"/"لإ"/"لآ" leaves 'ل' ('g').
+                last.text = "g".to_owned();
+                last.display_backspaces = 1;
+                return;
+            }
+        }
+        self.typed_units.pop();
     }
 
     pub fn word(&self) -> String {
-        self.typed_chars.iter().collect()
+        let mut out = String::new();
+        for unit in &self.typed_units {
+            out.push_str(&unit.text);
+        }
+        out
     }
 
     pub fn backspaces(&self) -> usize {
-        self.typed_chars.len()
+        self.typed_units.iter().map(|u| u.display_backspaces).sum()
     }
 
     pub fn clear_word(&mut self) {
-        self.typed_chars.clear();
+        self.typed_units.clear();
     }
 }
 
+pub fn is_digit_char(character: char) -> bool {
+    character.is_ascii_digit()
+        || ('\u{0660}'..='\u{0669}').contains(&character)
+        || ('\u{06F0}'..='\u{06F9}').contains(&character)
+}
+
+pub fn is_identifier_connector(character: char) -> bool {
+    matches!(
+        character,
+        '_' | '@' | '+' | '=' | '\\' | '#' | '$' | '%' | '&' | '*'
+    )
+}
+
+pub fn is_word_break_reset(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\u{00A0}' | '\t' | '\n' | '\r' | '!' | '?' | '؟' | '،' | '؛' | '(' | ')' | '{'
+            | '}' | '"' | '«' | '»'
+    )
+}
+
 pub fn is_word_character(character: char) -> bool {
-    // Digits are intentionally excluded so numbers are never buffered/rewritten.
-    character.is_alphabetic()
-        || matches!(
-            character,
-            '\'' | '’' | '-' | '`' | '[' | ']' | ';' | ',' | '.' | '/'
-        )
+    // Digits are intentionally excluded; Arabic diacritics are kept inside words.
+    !is_digit_char(character)
+        && (character.is_alphabetic()
+            || ('\u{064B}'..='\u{065F}').contains(&character)
+            || character == '\u{0670}'
+            || matches!(
+                character,
+                '\'' | '’' | '-' | '`' | '[' | ']' | ';' | ',' | '.' | '/'
+            ))
 }
 
 pub fn safe_vk_index(vk_code: u32) -> Option<usize> {
@@ -140,6 +224,36 @@ mod tests {
         assert_eq!(safe_vk_index(255), Some(255));
         assert_eq!(safe_vk_index(256), None);
         assert_eq!(safe_vk_index(u32::MAX), None);
+    }
+
+    #[test]
+    fn shifted_arabic_ligature_tracks_two_backspaces_and_single_backspace_leaves_lam() {
+        let mut state = HookState::default();
+        // On Windows Arabic 101, Shift+G emits "لأ" (2 UTF-16 code units) while detection uses "G".
+        state.push_text_with_backspaces("G", 2);
+        state.push_text("p");
+        state.push_text("l");
+        state.push_text("]");
+        assert_eq!(state.word(), "Gpl]");
+        assert_eq!(state.backspaces(), 5);
+
+        let mut lig = HookState::default();
+        lig.push_text_with_backspaces("G", 2);
+        assert_eq!(lig.backspaces(), 2);
+        lig.backspace();
+        assert_eq!(lig.word(), "g");
+        assert_eq!(lig.backspaces(), 1);
+    }
+
+    #[test]
+    fn diacritics_are_word_chars_and_digits_are_detected() {
+        assert!(is_word_character('\u{064E}')); // fatha
+        assert!(is_word_character('\u{0651}')); // shadda
+        assert!(is_digit_char('5'));
+        assert!(is_digit_char('٥'));
+        assert!(is_identifier_connector('_'));
+        assert!(is_word_break_reset(' '));
+        assert!(!is_word_break_reset('.'));
     }
 
     #[test]

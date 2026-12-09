@@ -46,7 +46,22 @@ INPUT_KEYBOARD = 1
 TU_NO_STATE_CHANGE = 0x0004
 PRIMARYLANGID_ARABIC = 0x01
 ARABIC_LAYOUT_SYMBOLS = set("`[];',./")
+IDENTIFIER_CONNECTORS = set("_@+=\\#$%&*")
+WORD_BREAK_RESET_CHARS = set(" \u00a0\t\n\r!?؟،؛(){}\"«»")
 IDLE_RESET_SECONDS = 8.0
+
+
+def _is_word_char(char: str) -> bool:
+    return (
+        not char.isdigit()
+        and (
+            char.isalpha()
+            or "\u064b" <= char <= "\u065f"
+            or char == "\u0670"
+            or char in "'’-"
+            or char in ARABIC_LAYOUT_SYMBOLS
+        )
+    )
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -126,6 +141,7 @@ class WindowsKeyboardHook:
         self.modifier_down_at: float = 0.0
         self.last_hwnd: int = 0
         self.last_key_time: float = 0.0
+        self.skip_until_boundary: bool = False
         self.suppressed_keyups: set[int] = set()
         self.pending_replacement: tuple[int, str] | None = None
         self.pending_lock = threading.Lock()
@@ -274,6 +290,7 @@ class WindowsKeyboardHook:
         def mouse_hook_proc(n_code, w_param, l_param):
             if n_code == HC_ACTION and int(w_param) in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
                 try:
+                    self.skip_until_boundary = False
                     self.monitor.clear_buffer()
                 except Exception:
                     pass
@@ -312,12 +329,12 @@ class WindowsKeyboardHook:
             self.hook = None
 
     def _reconcile_stuck_keys(self, now: float, force: bool = False):
-        if self.modifiers_down and (force or now - self.modifier_down_at > 3.0):
+        if self.modifiers_down:
             self.modifiers_down = {
                 vk for vk in self.modifiers_down
                 if self.user32.GetAsyncKeyState(vk) & 0x8000
             }
-        if self.shift_keys_down and (force or now - self.shift_down_at > 3.0):
+        if self.shift_keys_down and (force or now - self.shift_down_at > 1.0):
             self.shift_keys_down = {
                 vk for vk in self.shift_keys_down
                 if self.user32.GetAsyncKeyState(vk) & 0x8000
@@ -363,29 +380,36 @@ class WindowsKeyboardHook:
         self.last_hwnd = hwnd
         if hwnd_changed or (self.last_key_time and now - self.last_key_time > IDLE_RESET_SECONDS):
             self.monitor.clear_buffer()
+            self.skip_until_boundary = False
         self.last_key_time = now
 
         self._reconcile_stuck_keys(now, force=hwnd_changed)
         if self.modifiers_down & (VK_CONTROL_KEYS | VK_ALT_KEYS | VK_WINDOWS_KEYS):
             self.monitor.clear_buffer()
+            self.skip_until_boundary = False
             return False
 
         if key == VK_SPACE:
+            self.skip_until_boundary = False
             suppress = self.monitor.finish_native_word(" ", hwnd)
             if suppress:
                 self.suppressed_keyups.add(key)
             return suppress
         if key == VK_BACK:
+            if not getattr(self.monitor, "buffer", ""):
+                self.skip_until_boundary = True
             self.monitor.native_backspace()
             return False
         if key == VK_DELETE or key in VK_NAVIGATION_KEYS or key in (VK_RETURN, VK_TAB, VK_ESCAPE):
             self.monitor.clear_buffer()
+            self.skip_until_boundary = key == VK_DELETE or key in VK_NAVIGATION_KEYS
             return False
 
         char = self._translate_key(
             int(event.vkCode), int(event.scanCode), hwnd,
             shift_pressed=bool(self.shift_keys_down),
         )
+        display_backspaces = len(char)
         if self.shift_keys_down and (self._active_layout_id(hwnd) & 0x03FF) == PRIMARYLANGID_ARABIC:
             us_layout = self.user32.LoadKeyboardLayoutW("00000409", 0)
             if us_layout:
@@ -396,21 +420,34 @@ class WindowsKeyboardHook:
                 )
                 if len(physical) == 1 and physical.isascii() and physical.isalpha():
                     char = physical
-        if not char:
+        if not char or any(c.isdigit() for c in char):
             self.monitor.clear_buffer()
+            self.skip_until_boundary = True
             return False
-        if all(
-            c.isalpha() or c in "'’-" or c in ARABIC_LAYOUT_SYMBOLS
-            for c in char
-        ):
-            self.monitor.native_character(char)
+        if self.skip_until_boundary and not getattr(self.monitor, "buffer", ""):
+            if all(c in WORD_BREAK_RESET_CHARS for c in char):
+                self.skip_until_boundary = False
+            return False
+        if all(_is_word_char(c) for c in char):
+            if display_backspaces != len(char):
+                try:
+                    self.monitor.native_character(char, display_backspaces=display_backspaces)
+                except TypeError:
+                    self.monitor.native_character(char)
+            else:
+                self.monitor.native_character(char)
+        elif any(c in IDENTIFIER_CONNECTORS for c in char):
+            self.monitor.clear_buffer()
+            self.skip_until_boundary = True
         elif len(char) == 1 and not char.isdigit():
+            self.skip_until_boundary = char not in WORD_BREAK_RESET_CHARS
             suppress = self.monitor.finish_native_word(char, hwnd)
             if suppress:
                 self.suppressed_keyups.add(key)
             return suppress
         else:
             self.monitor.clear_buffer()
+            self.skip_until_boundary = True
         return False
 
     def _active_layout_id(self, hwnd) -> int:

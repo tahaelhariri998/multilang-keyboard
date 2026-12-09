@@ -1,4 +1,7 @@
-use crate::state::{is_word_character, safe_vk_index, HookState, PendingReplacement};
+use crate::state::{
+    is_digit_char, is_identifier_connector, is_word_break_reset, is_word_character, safe_vk_index,
+    HookState, PendingReplacement,
+};
 use crate::{CORRECTION_CALLBACK, STATUS_CALLBACK};
 use std::collections::HashSet;
 use std::mem::{size_of, zeroed};
@@ -400,6 +403,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: is
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             st.clear_word();
+            st.skip_until_boundary = false;
         }));
     }
     CallNextHookEx(
@@ -468,9 +472,13 @@ unsafe fn process_key_event(message: u32, event: &LowLevelKeyboardEvent) -> bool
     state.on_hwnd_or_idle(hwnd, Instant::now());
 
     if key == VK_SPACE {
+        state.skip_until_boundary = false;
         return complete_word(&mut state, " ", key, hwnd);
     }
     if key == VK_BACK {
+        if state.backspaces() == 0 {
+            state.skip_until_boundary = true;
+        }
         state.backspace();
         return false;
     }
@@ -479,6 +487,7 @@ unsafe fn process_key_event(message: u32, event: &LowLevelKeyboardEvent) -> bool
         || matches!(key, 0x21..=0x28 | 0x2D)
     {
         state.clear_word();
+        state.skip_until_boundary = key == VK_DELETE || matches!(key, 0x21..=0x28 | 0x2D);
         return false;
     }
 
@@ -488,10 +497,11 @@ unsafe fn process_key_event(message: u32, event: &LowLevelKeyboardEvent) -> bool
         GetKeyboardLayout(GetWindowThreadProcessId(hwnd, null_mut()))
     };
     let mut translated = translate_key(key, event.scan_code, hwnd, &state.shift_keys);
+    let actual_display_len = translated.chars().count();
     if !state.shift_keys.is_empty() && ((active_layout as u16) & 0x03FF) == PRIMARYLANGID_ARABIC {
         // Arabic 101 maps Shift+letter to Arabic marks and symbols. Use the
-        // physical US key only for detection; the original key still reaches
-        // the foreground app unchanged.
+        // physical US key only for detection while preserving actual display backspaces
+        // (e.g. Shift+G/T/B = "لأ"/"لإ"/"لآ" = 2 chars).
         let mut us_layout = US_KEYBOARD_LAYOUT.load(Ordering::Acquire);
         if us_layout == 0 {
             let us_name: Vec<u16> = "00000409\0".encode_utf16().collect();
@@ -510,16 +520,35 @@ unsafe fn process_key_event(message: u32, event: &LowLevelKeyboardEvent) -> bool
     }
     if translated.is_empty() {
         state.clear_word();
+        state.skip_until_boundary = true;
+        return false;
+    }
+    if translated.chars().any(is_digit_char) {
+        state.clear_word();
+        state.skip_until_boundary = true;
+        return false;
+    }
+    if state.typed_units.is_empty() && state.skip_until_boundary {
+        if translated.chars().all(is_word_break_reset) {
+            state.skip_until_boundary = false;
+        }
         return false;
     }
     if translated.chars().all(is_word_character) {
-        state.push_text(&translated);
+        state.push_text_with_backspaces(&translated, actual_display_len);
+        return false;
+    }
+    if translated.chars().any(is_identifier_connector) {
+        state.clear_word();
+        state.skip_until_boundary = true;
         return false;
     }
     if translated.chars().count() == 1 {
+        state.skip_until_boundary = !translated.chars().all(is_word_break_reset);
         return complete_word(&mut state, &translated, key, hwnd);
     }
     state.clear_word();
+    state.skip_until_boundary = true;
     false
 }
 

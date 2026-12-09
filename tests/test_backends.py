@@ -70,6 +70,57 @@ class WindowsBackendEnhancementTests(unittest.TestCase):
         hook._handle_event(WM_KEYDOWN, SimpleNamespace(vkCode=ord("5"), scanCode=6))
         self.assertEqual(received, [])
         self.assertTrue(cleared)
+        # Suffix right after digit must not be captured until a word-break reset arrives.
+        hook._handle_event(WM_KEYDOWN, SimpleNamespace(vkCode=ord("A"), scanCode=30))
+        self.assertEqual(received, [])
+        hook._handle_event(WM_KEYDOWN, SimpleNamespace(vkCode=VK_SPACE, scanCode=57))
+        hook._handle_event(WM_KEYDOWN, SimpleNamespace(vkCode=ord("B"), scanCode=48))
+        self.assertEqual(received, ["B"])
+
+    def test_shifted_arabic_ligature_preserves_two_backspaces_and_reconciles_modifiers(self):
+        monitor = main.TypingMonitor(lambda _status: None)
+        monitor.enabled = True
+        hook = WindowsKeyboardHook(monitor)
+
+        class FakeUser32:
+            def GetForegroundWindow(self):
+                return 77
+
+            def GetWindowThreadProcessId(self, _hwnd, _pid):
+                return 11
+
+            def GetKeyboardLayout(self, _tid):
+                return 0x0401
+
+            def GetKeyboardState(self, _state):
+                return 1
+
+            def GetAsyncKeyState(self, _vk):
+                return 0
+
+            def LoadKeyboardLayoutW(self, _name, _flags):
+                return 0x0409
+
+            def ToUnicodeEx(self, vk, _scan, _state, output, _cap, _flags, layout):
+                if layout == 0x0401 and vk == 0x47:
+                    output[0], output[1] = "ل", "أ"
+                    return 2
+                output[0] = "G" if vk == 0x47 else chr(vk).lower()
+                return 1
+
+        hook.user32 = FakeUser32()
+        # Simulate stale Alt modifier captured just now (<3s); next key must reconcile immediately.
+        hook.modifiers_down.add(0xA4)
+        hook.modifier_down_at = time.monotonic()
+        hook.shift_keys_down.add(0xA0)
+        hook.shift_down_at = time.monotonic()
+        hook._handle_event(WM_KEYDOWN, SimpleNamespace(vkCode=0x47, scanCode=34))
+        self.assertEqual(hook.modifiers_down, set())
+        self.assertEqual(monitor.buffer, "G")
+        self.assertEqual(monitor.backspace_count, 2)
+        monitor.native_backspace()
+        self.assertEqual(monitor.buffer, "g")
+        self.assertEqual(monitor.backspace_count, 1)
 
     def test_hwnd_change_and_vk_bounds_are_safe_in_windows_hook(self):
         received = []
@@ -227,11 +278,23 @@ class X11AndLayoutSwitcherTests(unittest.TestCase):
         monitor._on_press(SimpleNamespace(char="7"))
         self.assertEqual(monitor.buffer, "")
         self.assertEqual(monitor.backspace_count, 0)
+        # Immediately following digit, letters are skipped until a boundary resets state.
+        monitor._on_press(SimpleNamespace(char="a"))
+        self.assertEqual(monitor.buffer, "")
+        monitor._on_press(main.keyboard.Key.space)
+        monitor._on_press(SimpleNamespace(char="ب"))
+        monitor._on_press(SimpleNamespace(char="\u064e"))  # fatha stays inside word
+        self.assertEqual(monitor.buffer, "ب\u064e")
+        # Stale Alt modifier clears when released under any modifier alias.
+        monitor._on_press(main.keyboard.Key.alt_l)
+        self.assertTrue(monitor.modifier_keys)
+        monitor._on_release(main.keyboard.Key.alt_r)
+        self.assertFalse(monitor.modifier_keys)
 
     def test_layout_matches_arabic_variants(self):
-        for variant in ("ara", "sy", "eg", "ara(digits)", "Sy"):
+        for variant in ("ara", "ar", "sy", "eg", "ara(digits)", "ara+digits", "Sy"):
             self.assertTrue(layout_switcher._layout_matches(variant, "ar"))
-        for variant in ("us", "gb", "uk", "us(intl)"):
+        for variant in ("us", "en", "gb", "uk", "ie", "us(intl)"):
             self.assertTrue(layout_switcher._layout_matches(variant, "en"))
         self.assertFalse(layout_switcher._layout_matches("fr", "ar"))
 
@@ -331,6 +394,34 @@ class WaylandServerAndCliTests(unittest.TestCase):
                         self.assertEqual(reader.readline(), b"SHOWN\n")
                 self.assertEqual(shown, [True])
                 self.assertTrue(wayland_backend.show_running_instance())
+            finally:
+                server.stop()
+                if old_runtime is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old_runtime
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(socketserver, "ThreadingUnixStreamServer"),
+        "Unix domain socket server is POSIX-only",
+    )
+    def test_wayland_ipc_forwards_optional_source_layout(self):
+        old_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        with tempfile.TemporaryDirectory() as runtime:
+            os.environ["XDG_RUNTIME_DIR"] = runtime
+            monitor = main.TypingMonitor(lambda _status: None)
+            monitor.enabled = True
+            server = WaylandCorrectionServer(monitor)
+            try:
+                server.start()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(1)
+                    client.connect(str(server.path))
+                    with client.makefile("rb") as reader:
+                        client.sendall(b"WORD\tHELLO\tar\nWORD\tHELLO\nWORD\tHELLO\tbad\n")
+                        self.assertEqual(reader.readline(), b"FIX\ten\t1\tHELLO\n")
+                        self.assertEqual(reader.readline(), b"NONE\n")
+                        self.assertEqual(reader.readline(), b"ERR\n")
             finally:
                 server.stop()
                 if old_runtime is None:

@@ -84,14 +84,15 @@ inline std::string_view keyboardImLanguage(std::string_view imName) {
         layout = layout.substr(0, dash);
     }
     if (layout == "us" || layout == "gb" || layout == "uk" ||
-        layout == "ca" || layout == "au") {
+        layout == "ca" || layout == "au" || layout == "en" ||
+        layout == "ie" || layout == "nz" || layout == "za") {
         return "en";
     }
-    if (layout == "ara" || layout == "sy" || layout == "eg" || layout == "iq" ||
-        layout == "ma" || layout == "dz" || layout == "tn" || layout == "jo" ||
-        layout == "lb" || layout == "sa" || layout == "ae" || layout == "kw" ||
-        layout == "qa" || layout == "bh" || layout == "om" || layout == "ye" ||
-        layout == "ly" || layout == "sd" || layout == "ps") {
+    if (layout == "ara" || layout == "ar" || layout == "sy" || layout == "eg" ||
+        layout == "iq" || layout == "ma" || layout == "dz" || layout == "tn" ||
+        layout == "jo" || layout == "lb" || layout == "sa" || layout == "ae" ||
+        layout == "kw" || layout == "qa" || layout == "bh" || layout == "om" ||
+        layout == "ye" || layout == "ly" || layout == "sd" || layout == "ps") {
         return "ar";
     }
     return {};
@@ -146,6 +147,25 @@ inline bool isWordCharacter(char32_t codepoint) {
 
 inline bool isWordJoiner(char32_t codepoint) {
     return codepoint == U'\'' || codepoint == 0x2019 || codepoint == U'-';
+}
+
+inline bool isIdentifierConnector(char32_t codepoint) {
+    return codepoint == U'_' || codepoint == U'@' || codepoint == U'+' ||
+           codepoint == U'=' || codepoint == U'\\' || codepoint == U'#' ||
+           codepoint == U'$' || codepoint == U'%' || codepoint == U'&' ||
+           codepoint == U'*';
+}
+
+inline bool isWordBreakResetCharacter(char32_t codepoint) {
+    return codepoint == U' ' || codepoint == 0x00A0 ||
+           codepoint == U'\t' || codepoint == U'\n' || codepoint == U'\r' ||
+           codepoint == U'!' || codepoint == U'?' ||
+           codepoint == 0x061F /* ؟ */ || codepoint == 0x060C /* ، */ ||
+           codepoint == 0x061B /* ؛ */ ||
+           codepoint == U'(' || codepoint == U')' ||
+           codepoint == U'{' || codepoint == U'}' ||
+           codepoint == U'"' || codepoint == 0x00AB /* « */ ||
+           codepoint == 0x00BB /* » */;
 }
 
 inline bool isBoundaryCharacter(char32_t codepoint) {
@@ -329,17 +349,22 @@ inline uint32_t evdevFromKeycode(uint32_t keycode, bool shifted, char32_t observ
     return keycode;
 }
 
-inline bool isArabicShiftedSymbolOnLetterKey(char32_t cp) {
-    return cp == 0x061B /* ؛ */ || cp == 0x060C /* ، */ ||
-           cp == 0x0640 /* ـ */ || cp == U'}' || cp == U'{' ||
+inline bool isUnambiguousArabicShiftedLetterSymbol(char32_t cp) {
+    // Shifted Arabic 101 letter keys that are never normal Arabic punctuation.
+    return cp == 0x0640 /* ـ */ || cp == U'}' || cp == U'{' ||
            cp == U'[' || cp == U']' || cp == U'/' || cp == U'~' ||
-           cp == 0x00F7 /* ÷ */ || cp == 0x00D7 /* × */ ||
-           cp == U'`' || cp == U'\'' || cp == 0x2019;
+           cp == 0x00F7 /* ÷ */ || cp == 0x00D7 /* × */ || cp == U'`';
+}
+
+inline bool isArabicShiftedSymbolOnLetterKey(char32_t cp) {
+    return isUnambiguousArabicShiftedLetterSymbol(cp) ||
+           cp == 0x061B /* ؛ */ || cp == 0x060C /* ، */ ||
+           cp == U'\'' || cp == 0x2019;
 }
 
 inline char shiftedPhysicalUsLetter(char32_t observed, uint32_t keycode,
                                     bool shifted, bool altGr,
-                                    bool bufferEmpty) {
+                                    bool allowShiftedPunctuation) {
     if (!shifted || altGr || observed == 0) {
         return 0;
     }
@@ -353,10 +378,11 @@ inline char shiftedPhysicalUsLetter(char32_t observed, uint32_t keycode,
     if (letter == 0) {
         return 0;
     }
-    if (isArabicLetter(observed) || isArabicMark(observed)) {
+    if (isArabicLetter(observed) || isArabicMark(observed) ||
+        isUnambiguousArabicShiftedLetterSymbol(observed)) {
         return letter;
     }
-    if (bufferEmpty && isArabicShiftedSymbolOnLetterKey(observed)) {
+    if (allowShiftedPunctuation && isArabicShiftedSymbolOnLetterKey(observed)) {
         return letter;
     }
     return 0;
@@ -368,7 +394,17 @@ struct Composition {
     std::vector<size_t> displayByteLengths;
     std::vector<size_t> detectByteLengths;
     bool capturing = false;
+    bool skipUntilBoundary = false;
     std::unordered_set<uint32_t> consumedKeys;
+
+    bool detectHasAsciiUpper() const {
+        for (unsigned char ch : detectText) {
+            if (ch >= 'A' && ch <= 'Z') {
+                return true;
+            }
+        }
+        return false;
+    }
 
     void append(std::string_view displayChar, std::string_view detectChar) {
         displayText.append(displayChar);
@@ -415,6 +451,11 @@ struct Composition {
         displayByteLengths.clear();
         detectByteLengths.clear();
         capturing = false;
+    }
+
+    void resetAll() {
+        clear();
+        skipUntilBoundary = false;
     }
 
     int cursorByteOffset() const {

@@ -47,7 +47,7 @@ from recognizer import (
 from rust_backend import RustKeyboardHook, _library_candidates
 from windows_backend import WindowsKeyboardHook
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 logger = logging.getLogger("multilang")
 
@@ -210,11 +210,14 @@ class TypingMonitor:
         self.instance_server = None
         self.buffer = ""
         self.buffer_units: list[str] = []
+        self.unit_backspaces: list[int] = []
         self.backspace_count = 0
         self.last_key_time = 0.0
+        self.skip_until_boundary = False
         self.enabled = False
         self.busy = False
         self.modifier_keys = set()
+        self._modifier_down_at = 0.0
         self.pending_layout_switched = False
         self.pending_layout_switch_requested = False
         self.pending_language = None
@@ -310,7 +313,9 @@ class TypingMonitor:
 
     def _on_mouse_click(self, _x, _y, _button, pressed):
         if pressed:
-            self.clear_buffer()
+            with self._state_lock:
+                self.skip_until_boundary = False
+                self.clear_buffer()
 
     @staticmethod
     def _warm_language_model():
@@ -339,11 +344,11 @@ class TypingMonitor:
                 self.listener = None
         self.on_status("متوقف")
 
-    def correct_wayland_word(self, word: str):
+    def correct_wayland_word(self, word: str, source_layout: str | None = None):
         """Return a correction for the Fcitx5 module, which switches between AR/EN in-process."""
         if not self.enabled or not word:
             return None
-        replacement, target = self._recognize_word(word)
+        replacement, target = self._recognize_word(word, source_layout=source_layout)
         if replacement is None:
             return None
         self.on_status("تم التصحيح — " + ("English" if target == "en" else "العربية"))
@@ -377,7 +382,9 @@ class TypingMonitor:
                 f"تم تصحيح الكلمة، لكن تعذّر التبديل إلى {language}؛ سأعيد المحاولة عند كلمة واثقة أخرى"
             )
 
-    def _recognize_word(self, word: str):
+    def _recognize_word(self, word: str, source_layout: str | None = None):
+        if source_layout is not None and self._recognize == TypingMonitor._recognize:
+            return self._recognize(word, source_layout=source_layout)
         return self._recognize(word)
 
     _MODIFIER_KEYS = frozenset(
@@ -402,6 +409,22 @@ class TypingMonitor:
         if k is not None
     )
 
+    _IDENTIFIER_CONNECTORS = frozenset("_@+=\\#$%&*")
+    _WORD_BREAK_RESET_CHARS = frozenset(" \u00a0\t\n\r!?؟،؛(){}\"«»")
+
+    @staticmethod
+    def _is_word_char(char: str) -> bool:
+        return (
+            not char.isdigit()
+            and (
+                char.isalpha()
+                or "\u064b" <= char <= "\u065f"
+                or char == "\u0670"
+                or char in "'’-"
+                or char in ARABIC_LAYOUT_SYMBOLS
+            )
+        )
+
     def _on_press(self, key):
         with self._state_lock:
             if not self.enabled or self.busy:
@@ -409,16 +432,23 @@ class TypingMonitor:
             is_hashable = isinstance(key, collections.abc.Hashable)
             if is_hashable and (key in self._SHIFT_KEYS or key in self._LOCK_KEYS):
                 return
+            now = time.monotonic()
             if is_hashable and key in self._MODIFIER_KEYS:
                 self.clear_buffer()
+                self.skip_until_boundary = False
                 self.modifier_keys.add(key)
+                self._modifier_down_at = now
                 return
             if self.modifier_keys:
-                return
+                if now - self._modifier_down_at > 4.0:
+                    # Recover if Alt/Meta release was eaten by an OS layout-switch grab.
+                    self.modifier_keys.clear()
+                else:
+                    return
 
-            now = time.monotonic()
             if self.last_key_time and now - self.last_key_time > IDLE_RESET_SECONDS:
                 self.clear_buffer()
+                self.skip_until_boundary = False
             self.last_key_time = now
 
             try:
@@ -427,51 +457,76 @@ class TypingMonitor:
                 char = None
 
             if key == keyboard.Key.space or char == " ":
+                self.skip_until_boundary = False
                 self._finish_word(" ")
             elif char and len(char) == 1 and char in BOUNDARY_PUNCTUATION and char not in ARABIC_LAYOUT_SYMBOLS:
+                self.skip_until_boundary = char not in self._WORD_BREAK_RESET_CHARS
                 self._finish_word(char)
-            elif char and all(
-                c.isalpha() or c in "'’-" or c in ARABIC_LAYOUT_SYMBOLS
-                for c in char
-            ):
+            elif self.skip_until_boundary and not self.buffer:
+                if char and all(c in self._WORD_BREAK_RESET_CHARS for c in char):
+                    self.skip_until_boundary = False
+                elif key in (keyboard.Key.enter, keyboard.Key.tab, keyboard.Key.esc):
+                    self.skip_until_boundary = False
+            elif char and all(self._is_word_char(c) for c in char):
                 self.buffer += char
                 self.buffer_units.append(char)
+                self.unit_backspaces.append(len(char))
                 self.backspace_count += len(char)
             elif key == keyboard.Key.backspace:
                 if self.buffer_units:
                     last_unit = self.buffer_units.pop()
+                    last_bs = self.unit_backspaces.pop() if self.unit_backspaces else len(last_unit)
                     if len(last_unit) > 1:
                         self.buffer_units.append(last_unit[:-1])
-                    self.buffer = self.buffer[:-1]
+                        self.unit_backspaces.append(max(1, last_bs - 1))
+                    elif last_bs > 1:
+                        self.buffer_units.append(last_unit)
+                        self.unit_backspaces.append(last_bs - 1)
+                    if len(last_unit) > 1 or last_bs <= 1:
+                        self.buffer = self.buffer[:-1]
                     self.backspace_count = max(0, self.backspace_count - 1)
-            elif key == keyboard.Key.delete or key in (keyboard.Key.enter, keyboard.Key.tab, keyboard.Key.esc):
+                else:
+                    self.skip_until_boundary = True
+            elif key in (keyboard.Key.enter, keyboard.Key.tab, keyboard.Key.esc):
                 self.clear_buffer()
+                self.skip_until_boundary = False
+            elif key == keyboard.Key.delete or (char and any(c.isdigit() or c in self._IDENTIFIER_CONNECTORS for c in char)):
+                self.clear_buffer()
+                self.skip_until_boundary = True
             elif char and len(char) == 1 and not char.isdigit():
-                # Punctuation and symbols end a word, preserving the character if a
-                # conversion is made (for example Arabic comma or a closing bracket).
+                self.skip_until_boundary = char not in self._WORD_BREAK_RESET_CHARS
                 self._finish_word(char)
             else:
-                # Digits, cursor movement, and other special keys break the current word.
                 self.clear_buffer()
+                self.skip_until_boundary = True
 
     def _on_release(self, key):
         if isinstance(key, collections.abc.Hashable):
             with self._state_lock:
                 self.modifier_keys.discard(key)
+                if key in self._MODIFIER_KEYS:
+                    # On X11, Alt+Shift release can report only Meta or one side; clear stale state.
+                    self.modifier_keys.clear()
+        else:
+            with self._state_lock:
+                self.modifier_keys.clear()
 
     def clear_buffer(self):
         with self._state_lock:
             self.buffer = ""
             self.buffer_units = []
+            self.unit_backspaces = []
             self.backspace_count = 0
 
-    def native_character(self, char: str):
+    def native_character(self, char: str, display_backspaces: int | None = None):
         with self._state_lock:
             if not self.enabled or self.busy:
                 return
+            bs = len(char) if display_backspaces is None else max(1, int(display_backspaces))
             self.buffer += char
             self.buffer_units.append(char)
-            self.backspace_count += len(char)
+            self.unit_backspaces.append(bs)
+            self.backspace_count += bs
             self.last_key_time = time.monotonic()
 
     def native_backspace(self):
@@ -479,9 +534,21 @@ class TypingMonitor:
             if not self.enabled or self.busy or not self.buffer_units:
                 return
             last_unit = self.buffer_units.pop()
+            last_bs = self.unit_backspaces.pop() if self.unit_backspaces else len(last_unit)
             if len(last_unit) > 1:
                 self.buffer_units.append(last_unit[:-1])
-            self.buffer = self.buffer[:-1]
+                self.unit_backspaces.append(max(1, last_bs - 1))
+                self.buffer = self.buffer[:-1]
+            elif last_bs > 1:
+                if last_unit in ("G", "T", "B") and last_bs == 2:
+                    self.buffer_units.append("g")
+                    self.unit_backspaces.append(1)
+                    self.buffer = self.buffer[:-1] + "g"
+                else:
+                    self.buffer_units.append(last_unit)
+                    self.unit_backspaces.append(last_bs - 1)
+            else:
+                self.buffer = self.buffer[:-1]
             self.backspace_count = max(0, self.backspace_count - 1)
 
     def finish_native_word(self, boundary: str, hwnd) -> bool:
@@ -590,8 +657,8 @@ class TypingMonitor:
         ).start()
 
     @staticmethod
-    def _recognize(word: str):
-        return recognizer.recognize(word, zipf_fn=zipf_frequency)
+    def _recognize(word: str, source_layout: str | None = None):
+        return recognizer.recognize(word, zipf_fn=zipf_frequency, source_layout=source_layout)
 
     def _replace_typed_word(
         self, key_count: int, replacement: str, target: str, switch_requested: bool

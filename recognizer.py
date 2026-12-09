@@ -88,17 +88,92 @@ ARABIC_RANGE_END = "\u06ff"
 ARABIC_PRES_START = "\ufe70"
 ARABIC_PRES_END = "\ufeff"
 ARABIC_LAYOUT_SYMBOLS = set("`[];',./")
+ARABIC_NORM_TABLE = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه"})
+ARABIC_PROCLITICS = ("وال", "بال", "فال", "كال", "لل", "ال", "و", "ب", "ف", "ك", "ل")
 MIN_LANGUAGE_SCORE = 4.0
 MIN_LANGUAGE_MARGIN = 2.0
 MAX_NATIVE_SCORE = 4.0
 
 
-def _passes_language_confidence(target_score: float, other_score: float) -> bool:
+def _passes_language_confidence(
+    target_score: float,
+    other_score: float,
+    word_len: int | None = None,
+) -> bool:
+    if word_len is None:
+        return (
+            target_score >= MIN_LANGUAGE_SCORE
+            and other_score < MAX_NATIVE_SCORE
+            and target_score - other_score >= MIN_LANGUAGE_MARGIN
+        )
+    if word_len <= 2:
+        # Strict floor for 2-letter tokens to avoid corrupting abbreviations,
+        # shell commands, and short native Arabic/English words.
+        return (
+            target_score >= 5.2
+            and other_score < 2.2
+            and target_score - other_score >= 3.0
+        )
+    if word_len == 3:
+        if other_score == 0.0:
+            return target_score >= 3.2
+        return (
+            target_score >= 3.9
+            and other_score < 3.4
+            and target_score - other_score >= 2.0
+        )
+    if word_len == 4:
+        if other_score == 0.0:
+            return target_score >= 2.4
+        return (
+            target_score >= 3.4
+            and other_score < 3.6
+            and target_score - other_score >= 1.8
+        )
+    if other_score == 0.0:
+        return target_score >= 1.8
     return (
-        target_score >= MIN_LANGUAGE_SCORE
-        and other_score < MAX_NATIVE_SCORE
-        and target_score - other_score >= MIN_LANGUAGE_MARGIN
+        target_score >= 3.0
+        and other_score < 3.5
+        and target_score - other_score >= 1.8
     )
+
+
+def _is_pure_arabic_token(text: str) -> bool:
+    """Return True if every character is an Arabic letter or diacritic (no punctuation/marks like × or /)."""
+    if not text:
+        return False
+    return all(
+        ("\u0620" <= char <= "\u065f")
+        or ("\u066e" <= char <= "\u06d3")
+        or ("\u0750" <= char <= "\u077f")
+        or ("\u08a0" <= char <= "\u08ff")
+        or (ARABIC_PRES_START <= char <= ARABIC_PRES_END)
+        for char in text
+    )
+
+
+def _arabic_word_score(word: str, zipf_fn) -> float:
+    """Score an Arabic word with orthographic and proclitic stem fallbacks for rarer forms."""
+    if not _is_pure_arabic_token(word):
+        return 0.0
+    score = zipf_fn(word, "ar")
+    if score < 2.5 and len(word) >= 4:
+        normalized = word.translate(ARABIC_NORM_TABLE)
+        if normalized != word:
+            score = max(score, zipf_fn(normalized, "ar") - 0.15)
+    if score < 1.8 and len(word) >= 5:
+        for prefix in ARABIC_PROCLITICS:
+            if word.startswith(prefix) and len(word) - len(prefix) >= 4:
+                stem = word[len(prefix):]
+                stem_norm = stem.translate(ARABIC_NORM_TABLE)
+                stem_score = zipf_fn(stem, "ar")
+                if stem_norm != stem:
+                    stem_score = max(stem_score, zipf_fn(stem_norm, "ar") - 0.15)
+                if stem_score >= 3.2:
+                    score = max(score, stem_score - 0.8)
+                    break
+    return max(0.0, score)
 
 
 def has_arabic(text: str) -> bool:
@@ -207,7 +282,12 @@ def reconstruct_arabic_from_shifted(text: str) -> str:
 _UNSET = object()
 
 
-def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
+def recognize(
+    word: str,
+    zipf_fn=_UNSET,
+    *,
+    source_layout: str | None = None,
+) -> tuple[str | None, str | None]:
     """Recognize if a word was typed on the wrong layout and return (replacement, target_lang)."""
     if zipf_fn is _UNSET:
         zipf_fn = zipf_frequency
@@ -230,7 +310,7 @@ def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
                 to_arabic_with_hamzas(word) if not word.isupper() else to_arabic(word)
             )
             if candidate_ar != word:
-                arabic_score = zipf_fn(candidate_ar, "ar")
+                arabic_score = _arabic_word_score(candidate_ar, zipf_fn)
                 if any(char in ARABIC_LAYOUT_SYMBOLS for char in word):
                     english_score = 0.0
                 else:
@@ -243,7 +323,7 @@ def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
                         ),
                         default=0.0,
                     )
-                if _passes_language_confidence(arabic_score, english_score):
+                if _passes_language_confidence(arabic_score, english_score, len(candidate_ar)):
                     return candidate_ar, "ar"
 
         if normalized in ARABIC_WORDS or reconstructed_norm in ARABIC_WORDS:
@@ -253,6 +333,11 @@ def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
             zipf_fn(normalized, "ar"),
             zipf_fn(reconstructed_norm, "ar") if reconstructed_ar != word else 0.0,
         )
+        if arabic_score == 0.0 and len(reconstructed_norm) >= 4:
+            arabic_score = max(
+                arabic_score,
+                zipf_fn(reconstructed_norm.translate(ARABIC_NORM_TABLE), "ar"),
+            )
 
         best_score = 0.0
         best_match: tuple[str, str, str] | None = None
@@ -264,7 +349,7 @@ def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
                 raw_stem = raw_cand
             else:
                 match = TRAILING_ENGLISH_EN_PATTERN.fullmatch(folded)
-                if not match or len(match.group(1)) < 3:
+                if not match or len(match.group(1)) < 2:
                     continue
                 stem = match.group(1)
                 suffix = match.group(2)
@@ -274,22 +359,45 @@ def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
                 best_score = score
                 best_match = (raw_stem, stem, suffix)
 
-        if best_match is not None and _passes_language_confidence(best_score, arabic_score):
+        if best_match is not None and _passes_language_confidence(
+            best_score, arabic_score, len(best_match[1])
+        ):
             raw_stem, stem, suffix = best_match
             if any(char.isascii() and char.isupper() for char in raw_stem):
                 return raw_stem + suffix, "en"
             return stem + suffix, "en"
         return None, None
 
-    if word.isascii() and all(char.lower() in ENGLISH_TO_ARABIC for char in word):
+    if source_layout == "ar" and word.isascii() and word.isalpha() and word.isupper():
+        # All-shifted physical US letters typed while the Arabic layout was active
+        # (screen showed Arabic marks/symbols such as "×،" for "OK").
+        ar_reconstructed = reconstruct_arabic_from_shifted(word).casefold()
+        arabic_score = _arabic_word_score(ar_reconstructed, zipf_fn)
+        en_score = (
+            max(zipf_fn(normalized, "en"), 5.5)
+            if normalized in ENGLISH_WORDS
+            else zipf_fn(normalized, "en")
+        )
+        if _passes_language_confidence(en_score, arabic_score, len(word)) or (
+            len(word) == 2 and arabic_score == 0.0 and en_score >= 4.5
+        ):
+            return word, "en"
+        return None, None
+
+    if source_layout != "ar" and word.isascii() and all(char.lower() in ENGLISH_TO_ARABIC for char in word):
         if normalized in ENGLISH_WORDS:
             return None, None
 
         has_symbols = any(char in ARABIC_LAYOUT_SYMBOLS for char in word)
         if has_symbols:
-            stripped = word.rstrip("".join(TRAILING_ENGLISH_PUNCTUATION))
-            if stripped and stripped != word and stripped.isalpha():
-                english_score = zipf_fn(stripped.casefold(), "en")
+            if (
+                len(word) >= 2
+                and word[-1] in TRAILING_ENGLISH_PUNCTUATION
+                and word[:-1].isalpha()
+            ):
+                stem = word[:-1].casefold()
+                en_z = zipf_fn(stem, "en")
+                english_score = 0.0 if (len(stem) == 2 and en_z < 4.2) else en_z
             else:
                 english_score = 0.0
         else:
@@ -299,19 +407,25 @@ def recognize(word: str, zipf_fn=_UNSET) -> tuple[str | None, str | None]:
         has_lower_or_sym = any(
             char.islower() or char in ARABIC_LAYOUT_SYMBOLS for char in word
         )
-        if (
-            has_upper
-            and has_lower_or_sym
-            and any(char in SHIFTED_HAMZA_MAP for char in word)
-        ):
+        hamza_cand = None
+        hamza_score = 0.0
+        if any(char in SHIFTED_HAMZA_MAP for char in word):
             hamza_cand = to_arabic_with_hamzas(word)
-            hamza_score = zipf_fn(hamza_cand, "ar")
-            if _passes_language_confidence(hamza_score, english_score):
+            hamza_score = _arabic_word_score(hamza_cand, zipf_fn)
+            # Preserve intentional Shift+hamza letters (e.g. Hkh -> أنا) whenever valid.
+            if has_upper and has_lower_or_sym and _passes_language_confidence(
+                hamza_score, english_score, len(hamza_cand)
+            ):
                 return hamza_cand, "ar"
 
         lower_cand = to_arabic(word)
-        lower_score = zipf_fn(lower_cand, "ar")
-        if _passes_language_confidence(lower_score, english_score):
-            return lower_cand, "ar"
+        lower_score = _arabic_word_score(lower_cand, zipf_fn)
+        if hamza_cand is not None and hamza_score > lower_score:
+            best_cand, best_ar_score = hamza_cand, hamza_score
+        else:
+            best_cand, best_ar_score = lower_cand, lower_score
+
+        if _passes_language_confidence(best_ar_score, english_score, len(best_cand)):
+            return best_cand, "ar"
 
     return None, None

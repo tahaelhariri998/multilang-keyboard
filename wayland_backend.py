@@ -99,13 +99,21 @@ class _RequestHandler(socketserver.StreamRequestHandler):
                         if language in ("en", "ar") else b"NONE\n"
                     )
                 elif request.startswith("WORD\t"):
-                    word = request[5:]
-                    if len(word.encode("utf-8")) > 2048 or not word:
+                    payload = request[5:]
+                    if len(payload.encode("utf-8")) > 2048 or not payload:
+                        self.wfile.write(b"ERR\n")
+                        self.wfile.flush()
+                        continue
+                    word, sep, source_layout = payload.partition("\t")
+                    if "\t" in source_layout or not word or (sep and source_layout not in ("en", "ar")):
                         self.wfile.write(b"ERR\n")
                         self.wfile.flush()
                         continue
                     try:
-                        result = monitor.correct_wayland_word(word)
+                        if sep:
+                            result = monitor.correct_wayland_word(word, source_layout=source_layout)
+                        else:
+                            result = monitor.correct_wayland_word(word)
                     except Exception:
                         result = None
                     if result is None:

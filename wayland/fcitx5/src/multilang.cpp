@@ -248,6 +248,15 @@ bool isIgnoredNonCharKey(fcitx::KeySym sym) {
            sym == FcitxKey_Scroll_Lock;
 }
 
+bool isBoundaryResetControlKey(fcitx::KeySym sym) {
+    return sym == FcitxKey_Return ||
+           sym == FcitxKey_KP_Enter ||
+           sym == FcitxKey_Tab ||
+           sym == FcitxKey_ISO_Left_Tab ||
+           sym == FcitxKey_KP_Tab ||
+           sym == FcitxKey_Escape;
+}
+
 class MultilangModule : public fcitx::AddonInstance {
 public:
     explicit MultilangModule(fcitx::Instance *instance) : instance_(instance) {
@@ -291,6 +300,7 @@ private:
         auto *context = event.inputContext();
         auto &state = contextState(context);
         if (!state.capturing && state.displayText.empty()) {
+            state.skipUntilBoundary = false;
             return;
         }
         if (context->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit)) {
@@ -298,12 +308,14 @@ private:
         } else {
             commitPending(context, state);
         }
+        state.skipUntilBoundary = false;
     }
 
     void onFocusOut(fcitx::FocusOutEvent &event) {
         auto *context = event.inputContext();
         auto &state = contextState(context);
         if (!state.capturing && state.displayText.empty()) {
+            state.skipUntilBoundary = false;
             return;
         }
         if (context->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit)) {
@@ -311,6 +323,7 @@ private:
         } else {
             commitPending(context, state);
         }
+        state.skipUntilBoundary = false;
     }
 
     void onSwitchInputMethod(fcitx::InputContextSwitchInputMethodEvent &event) {
@@ -319,6 +332,7 @@ private:
         if (state.capturing || !state.displayText.empty()) {
             commitPending(context, state);
         }
+        state.skipUntilBoundary = false;
     }
 
     void onKeyEvent(fcitx::KeyEvent &event) {
@@ -370,12 +384,14 @@ private:
             if (state.capturing) {
                 commitPending(context, state);
             }
+            state.skipUntilBoundary = false;
             return;
         }
 
         if (srcKey.sym() == FcitxKey_BackSpace || event.key().check(FcitxKey_BackSpace)) {
             if (!state.capturing || state.displayText.empty()) {
                 state.capturing = false;
+                state.skipUntilBoundary = true;
                 return;
             }
             state.backspace();
@@ -390,14 +406,16 @@ private:
             if (state.capturing) {
                 commitPending(context, state);
             }
+            state.skipUntilBoundary = !isBoundaryResetControlKey(srcKey.sym());
             return;
         }
 
-        // Never trap digits inside preedit; flush any active word and let digits pass through.
+        // Never trap digits inside preedit; flush any active word and skip until boundary.
         if (multilang::isDigit(observed)) {
             if (state.capturing) {
                 commitPending(context, state);
             }
+            state.skipUntilBoundary = true;
             return;
         }
 
@@ -405,22 +423,34 @@ private:
         const bool altGr = srcKey.states().test(fcitx::KeyState::Mod5);
         const uint32_t physicalCode = static_cast<uint32_t>(
             srcKey.code() ? srcKey.code() : event.origKey().code());
+        const bool allowShiftedPunctuation =
+            state.displayText.empty() || state.detectHasAsciiUpper();
         const char shiftedUpper =
             activeLang == "ar"
                 ? multilang::shiftedPhysicalUsLetter(
-                      observed, physicalCode, shifted, altGr, state.displayText.empty())
+                      observed, physicalCode, shifted, altGr, allowShiftedPunctuation)
                 : 0;
 
         const bool wordChar = multilang::isWordCharacter(observed);
         const bool joiner = multilang::isWordJoiner(observed) && !state.displayText.empty();
         const bool starter = shiftedUpper != 0;
 
-        if (!state.capturing && !wordChar && !starter) {
-            return;
-        }
-
         if (!state.capturing) {
+            if (state.skipUntilBoundary) {
+                if (multilang::isWordBreakResetCharacter(observed)) {
+                    state.skipUntilBoundary = false;
+                }
+                return;
+            }
+            if (multilang::isIdentifierConnector(observed)) {
+                state.skipUntilBoundary = true;
+                return;
+            }
+            if (!wordChar && !starter) {
+                return;
+            }
             if (!client_.serviceReady()) {
+                state.skipUntilBoundary = true;
                 return;
             }
             state.capturing = true;
@@ -434,6 +464,7 @@ private:
                 state.displayText.size() + displayChar.size() > multilang::kMaximumWordBytes ||
                 state.detectText.size() + detectChar.size() > multilang::kMaximumWordBytes) {
                 commitPending(context, state);
+                state.skipUntilBoundary = true;
                 return;
             }
             state.append(displayChar, detectChar);
@@ -443,26 +474,41 @@ private:
             return;
         }
 
+        if (multilang::isIdentifierConnector(observed)) {
+            commitPending(context, state);
+            state.skipUntilBoundary = true;
+            return;
+        }
+
         if (multilang::isBoundaryCharacter(observed)) {
             const std::string boundary = multilang::ucs4ToUtf8(observed);
-            finishWord(context, state, boundary, activeIm);
+            finishWord(context, state, boundary, activeIm, activeLang);
+            state.skipUntilBoundary = !multilang::isWordBreakResetCharacter(observed);
             rememberConsumed(state, event);
             event.filterAndAccept();
             return;
         }
 
         commitPending(context, state);
+        state.skipUntilBoundary = !multilang::isWordBreakResetCharacter(observed);
     }
 
     void finishWord(fcitx::InputContext *context, multilang::Composition &state,
-                    const std::string &boundary, const std::string &activeIm) {
+                    const std::string &boundary, const std::string &activeIm,
+                    std::string_view activeLang) {
         std::string replacement;
         std::string targetLanguage;
         bool fixed = false;
 
         if (multilang::utf8CharCount(state.detectText) >= 2) {
+            std::string payload = "WORD\t" + state.detectText;
+            if (state.displayText != state.detectText &&
+                (activeLang == "en" || activeLang == "ar")) {
+                payload.push_back('\t');
+                payload.append(activeLang);
+            }
             std::string response;
-            if (client_.request("WORD\t" + state.detectText, response)) {
+            if (client_.request(payload, response)) {
                 if (auto parsed = multilang::parseFixResponse(response)) {
                     replacement = std::move(parsed->replacement);
                     targetLanguage = std::move(parsed->language);

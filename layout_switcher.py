@@ -17,18 +17,18 @@ logger = logging.getLogger("multilang.layout")
 PRIMARYLANGID_ARABIC = 0x01
 PRIMARYLANGID_ENGLISH = 0x09
 
-ENGLISH_XKB_LAYOUTS = {"us", "gb", "uk", "ca", "au"}
+ENGLISH_XKB_LAYOUTS = {"us", "gb", "uk", "ca", "au", "en", "ie", "nz", "za"}
 ARABIC_XKB_LAYOUTS = {
-    "ara", "sy", "eg", "iq", "ma", "dz", "tn", "jo", "lb", "kw",
-    "sa", "ae", "qa", "bh", "om", "ye", "ly", "sd", "ps",
+    "ara", "ar", "sy", "eg", "iq", "ma", "dz", "tn", "jo", "lb",
+    "kw", "sa", "ae", "qa", "bh", "om", "ye", "ly", "sd", "ps",
 }
 
 
 def _layout_matches(layout_name: str, language: str) -> bool:
-    """Match an XKB/Fcitx layout name or variant (e.g. 'ara(digits)', 'ara-digits') to 'en' or 'ar'."""
+    """Match an XKB/Fcitx layout name or variant (e.g. 'ara(digits)', 'ara+digits') to 'en' or 'ar'."""
     if not layout_name:
         return False
-    base = re.split(r"[(-]", layout_name, maxsplit=1)[0].strip().lower()
+    base = re.split(r"[(\-+]", layout_name, maxsplit=1)[0].strip().lower()
     targets = ENGLISH_XKB_LAYOUTS if language == "en" else ARABIC_XKB_LAYOUTS
     return base in targets
 
@@ -311,6 +311,21 @@ class LayoutSwitcher:
         desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
         if "kde" in desktop or "plasma" in desktop:
             return LayoutSwitcher._switch_kde(language)
+
+        remote = shutil.which("fcitx5-remote")
+        if remote:
+            try:
+                subprocess.run(
+                    [remote, "--check"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+                if LayoutSwitcher._switch_fcitx(language):
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
 
         # GNOME supports changing the current source while preserving the source list.
         if shutil.which("gsettings"):
